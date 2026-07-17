@@ -1,0 +1,1158 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Code2,
+  Folder,
+  FolderOpen,
+  History,
+  Loader2,
+  Moon,
+  PauseCircle,
+  Play,
+  RefreshCw,
+  Send,
+  Settings,
+  Shield,
+  Square,
+  Sun,
+  Terminal,
+  X
+} from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { StatusPill } from "@codex-local/ui";
+import type {
+  ActivityItem,
+  ApprovalRequestView,
+  BootstrapPayload,
+  ChangedFile,
+  ClientCommand,
+  ConversationMessage,
+  ConversationSummary,
+  ControllerEvent,
+  DiagnosticsEntry,
+  ModelOption,
+  PermissionMode,
+  PromptTemplate,
+  TurnStatus,
+  WorkspaceInfo
+} from "@codex-local/shared";
+import { renderTemplate } from "@codex-local/shared";
+
+type View = "conversation" | "templates" | "settings" | "diagnostics";
+
+interface AppState {
+  bootstrap: BootstrapPayload | null;
+  wsState: "connecting" | "connected" | "disconnected";
+  activeWorkspace: WorkspaceInfo | null;
+  workspaceInput: string;
+  conversations: ConversationSummary[];
+  activeThreadId: string | null;
+  activeTurnId: string | null;
+  turnStatus: TurnStatus;
+  models: ModelOption[];
+  modelsLoading: boolean;
+  modelError: string | null;
+  selectedModel: string | null;
+  messages: ConversationMessage[];
+  activities: ActivityItem[];
+  approvals: ApprovalRequestView[];
+  changedFiles: ChangedFile[];
+  unifiedDiff: string;
+  prompt: string;
+  steerPrompt: string;
+  permissionMode: PermissionMode;
+  view: View;
+  diagnostics: DiagnosticsEntry[];
+  error: string | null;
+}
+
+const initialState: AppState = {
+  bootstrap: null,
+  wsState: "connecting",
+  activeWorkspace: null,
+  workspaceInput: "",
+  conversations: [],
+  activeThreadId: null,
+  activeTurnId: null,
+  turnStatus: "idle",
+  models: [],
+  modelsLoading: false,
+  modelError: null,
+  selectedModel: null,
+  messages: [],
+  activities: [],
+  approvals: [],
+  changedFiles: [],
+  unifiedDiff: "",
+  prompt: "",
+  steerPrompt: "",
+  permissionMode: "workspace-write",
+  view: "conversation",
+  diagnostics: [],
+  error: null
+};
+
+export function App() {
+  const [state, setState] = useState<AppState>(initialState);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function bootstrap() {
+      try {
+        const response = await fetch("/api/bootstrap", { credentials: "same-origin" });
+        if (!response.ok) {
+          throw new Error(await response.text());
+        }
+        const payload = (await response.json()) as BootstrapPayload;
+        if (cancelled) {
+          return;
+        }
+        setState((current) => ({
+          ...current,
+          bootstrap: payload,
+          permissionMode: payload.preferences.permissionMode,
+          selectedModel: payload.preferences.selectedModel ?? null,
+          diagnostics: payload.diagnostics
+        }));
+        void loadModels();
+        connectWebSocket();
+      } catch (error) {
+        setState((current) => ({
+          ...current,
+          wsState: "disconnected",
+          error: error instanceof Error ? error.message : "Bootstrap failed"
+        }));
+      }
+    }
+    void bootstrap();
+    return () => {
+      cancelled = true;
+      wsRef.current?.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    const theme = state.bootstrap?.preferences.theme ?? "system";
+    document.documentElement.dataset.theme = theme;
+  }, [state.bootstrap?.preferences.theme]);
+
+  const pendingApproval = state.approvals.find((approval) => approval.status === "pending");
+  const connectionTone = state.wsState === "connected" ? "good" : state.wsState === "connecting" ? "active" : "danger";
+  const codexTone =
+    state.bootstrap?.codexConnectionState === "ready"
+      ? "good"
+      : state.bootstrap?.codexConnectionState === "auth-required"
+        ? "warning"
+        : "neutral";
+
+  function connectWebSocket() {
+    const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${protocol}://${window.location.host}/ws`);
+    wsRef.current = ws;
+    ws.addEventListener("open", () => {
+      setState((current) => ({ ...current, wsState: "connected" }));
+    });
+    ws.addEventListener("close", () => {
+      setState((current) => ({ ...current, wsState: "disconnected" }));
+    });
+    ws.addEventListener("message", (event) => {
+      const parsed = JSON.parse(String(event.data)) as ControllerEvent;
+      setState((current) => reduceEvent(current, parsed));
+    });
+  }
+
+  function sendCommand(command: ClientCommand) {
+    if (wsRef.current?.readyState !== WebSocket.OPEN) {
+      setState((current) => ({ ...current, error: "Controller connection is not open." }));
+      return;
+    }
+    wsRef.current.send(JSON.stringify(command));
+  }
+
+  async function validateWorkspace(path: string) {
+    const response = await fetch("/api/workspaces/validate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ path })
+    });
+    if (!response.ok) {
+      throw new Error(await response.text());
+    }
+    const workspace = (await response.json()) as WorkspaceInfo;
+    setState((current) => ({
+      ...current,
+      bootstrap: current.bootstrap
+        ? {
+            ...current.bootstrap,
+            recentWorkspaces: upsertWorkspace(current.bootstrap.recentWorkspaces, workspace)
+          }
+        : current.bootstrap,
+      activeWorkspace: workspace,
+      workspaceInput: workspace.path,
+      error: null,
+      changedFiles: [],
+      unifiedDiff: "",
+      activeThreadId: null,
+      messages: [],
+      activities: []
+    }));
+    await loadConversations(workspace.path);
+  }
+
+  async function pickWorkspace() {
+    const response = await fetch("/api/workspaces/pick", {
+      method: "POST",
+      credentials: "same-origin"
+    });
+    if (!response.ok) {
+      throw new Error(await response.text());
+    }
+    const payload = (await response.json()) as { cancelled: boolean; workspace?: WorkspaceInfo };
+    if (payload.workspace) {
+      setState((current) => ({
+        ...current,
+        bootstrap: current.bootstrap
+          ? {
+              ...current.bootstrap,
+              recentWorkspaces: upsertWorkspace(current.bootstrap.recentWorkspaces, payload.workspace!)
+            }
+          : current.bootstrap,
+        activeWorkspace: payload.workspace ?? null,
+        workspaceInput: payload.workspace?.path ?? current.workspaceInput,
+        error: null
+      }));
+      await loadConversations(payload.workspace.path);
+    }
+  }
+
+  async function removeRecentWorkspace(path: string) {
+    const response = await fetch("/api/workspaces/recent", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ path })
+    });
+    if (!response.ok) {
+      const message = await awaitSafeText(response);
+      setState((current) => ({ ...current, error: message }));
+      return;
+    }
+    setState((current) =>
+      current.bootstrap
+        ? {
+            ...current,
+            bootstrap: {
+              ...current.bootstrap,
+              recentWorkspaces: current.bootstrap.recentWorkspaces.filter((workspace) => workspace.path !== path)
+            }
+          }
+        : current
+    );
+  }
+
+  async function loadConversations(workspacePath: string) {
+    const response = await fetch(`/api/conversations?workspacePath=${encodeURIComponent(workspacePath)}`, {
+      credentials: "same-origin"
+    });
+    if (!response.ok) {
+      setState((current) => ({ ...current, conversations: [] }));
+      return;
+    }
+    const payload = (await response.json()) as { conversations: ConversationSummary[] };
+    setState((current) => ({ ...current, conversations: payload.conversations }));
+  }
+
+  async function loadModels() {
+    setState((current) => ({ ...current, modelsLoading: true, modelError: null }));
+    try {
+      const response = await fetch("/api/models", { credentials: "same-origin" });
+      if (!response.ok) {
+        throw new Error(await awaitSafeText(response));
+      }
+      const payload = (await response.json()) as { models: ModelOption[] };
+      setState((current) => ({
+        ...current,
+        models: payload.models,
+        modelsLoading: false,
+        modelError: null
+      }));
+    } catch (error) {
+      setState((current) => ({
+        ...current,
+        modelsLoading: false,
+        modelError: error instanceof Error ? error.message : "Could not load model list."
+      }));
+    }
+  }
+
+  async function updateTheme(theme: "system" | "light" | "dark") {
+    const response = await fetch("/api/preferences", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ theme })
+    });
+    if (response.ok) {
+      const payload = (await response.json()) as { preferences: BootstrapPayload["preferences"] };
+      setState((current) =>
+        current.bootstrap
+          ? { ...current, bootstrap: { ...current.bootstrap, preferences: payload.preferences } }
+          : current
+      );
+    }
+  }
+
+  async function updateSelectedModel(selectedModel: string | null) {
+    setState((current) => ({ ...current, selectedModel, modelError: null }));
+    const response = await fetch("/api/preferences", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ selectedModel })
+    });
+    if (response.ok) {
+      const payload = (await response.json()) as { preferences: BootstrapPayload["preferences"] };
+      setState((current) =>
+        current.bootstrap
+          ? {
+              ...current,
+              selectedModel: payload.preferences.selectedModel ?? null,
+              bootstrap: { ...current.bootstrap, preferences: payload.preferences }
+            }
+          : { ...current, selectedModel: payload.preferences.selectedModel ?? null }
+      );
+      return;
+    }
+    setState((current) => ({
+      ...current,
+      modelError: "Model preference was not saved."
+    }));
+  }
+
+  function startTurn() {
+    if (!state.activeWorkspace || state.prompt.trim().length === 0) {
+      return;
+    }
+    const prompt = state.prompt;
+    setState((current) => ({
+      ...current,
+      prompt: "",
+      turnStatus: "running",
+      messages: [
+        ...current.messages,
+        { id: `local-${Date.now()}`, role: "user", text: prompt, createdAt: Date.now() }
+      ]
+    }));
+    sendCommand({
+      type: "start_turn",
+      workspacePath: state.activeWorkspace.path,
+      threadId: state.activeThreadId ?? undefined,
+      prompt,
+      permissionMode: state.permissionMode,
+      selectedModel: state.selectedModel
+    });
+  }
+
+  function steerTurn() {
+    if (!state.activeThreadId || !state.activeTurnId || state.steerPrompt.trim().length === 0) {
+      return;
+    }
+    const prompt = state.steerPrompt;
+    setState((current) => ({ ...current, steerPrompt: "" }));
+    sendCommand({ type: "steer_turn", threadId: state.activeThreadId, turnId: state.activeTurnId, prompt });
+  }
+
+  function interruptTurn() {
+    if (!state.activeThreadId || !state.activeTurnId) {
+      return;
+    }
+    sendCommand({ type: "interrupt_turn", threadId: state.activeThreadId, turnId: state.activeTurnId });
+  }
+
+  function decideApproval(approval: ApprovalRequestView, decision: "approve" | "reject" | "cancel") {
+    sendCommand({ type: "approval_decision", approvalId: approval.id, decision });
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <Code2 aria-hidden="true" />
+          <div>
+            <strong>Codex Local</strong>
+            <span>Workspace</span>
+          </div>
+        </div>
+
+        <section className="workspace-section">
+          <label htmlFor="workspace-path">Workspace path</label>
+          <div className="workspace-input">
+            <input
+              id="workspace-path"
+              type="text"
+              value={state.workspaceInput}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                setState((current) => ({ ...current, workspaceInput: value }));
+              }}
+              placeholder="Type or paste a local folder path"
+            />
+            <button
+              type="button"
+              className="icon-button"
+              title="Choose folder"
+              onClick={() => void pickWorkspace().catch((error: unknown) => setState((current) => ({ ...current, error: String(error) })))}
+            >
+              <FolderOpen aria-hidden="true" />
+            </button>
+          </div>
+          <button
+            type="button"
+            className="full-button"
+            onClick={() => void validateWorkspace(state.workspaceInput).catch((error: unknown) => setState((current) => ({ ...current, error: String(error) })))}
+          >
+            <Folder aria-hidden="true" />
+            Use path
+          </button>
+          {state.activeWorkspace ? (
+            <div className="workspace-current">
+              <span>{state.activeWorkspace.path}</span>
+              {!state.activeWorkspace.isGitRepository ? <small>{state.activeWorkspace.warning}</small> : null}
+            </div>
+          ) : null}
+          {state.bootstrap?.recentWorkspaces.length ? (
+            <div className="recent-workspaces" aria-label="Recent workspaces">
+              <div className="section-title">Recent</div>
+              {state.bootstrap.recentWorkspaces.map((workspace) => (
+                <div className="recent-workspace-row" key={workspace.path}>
+                  <button
+                    type="button"
+                    title={workspace.path}
+                    onClick={() => void validateWorkspace(workspace.path).catch((error: unknown) => setState((current) => ({ ...current, error: String(error) })))}
+                  >
+                    <span>{workspace.displayName}</span>
+                    <small>{workspace.path}</small>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    title="Remove recent workspace"
+                    onClick={() => void removeRecentWorkspace(workspace.path)}
+                  >
+                    <X aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </section>
+
+        <nav className="sidebar-nav" aria-label="Primary">
+          <button type="button" className={state.view === "conversation" ? "selected" : ""} onClick={() => setState((current) => ({ ...current, view: "conversation" }))}>
+            <History aria-hidden="true" />
+            Conversations
+          </button>
+          <button type="button" className={state.view === "templates" ? "selected" : ""} onClick={() => setState((current) => ({ ...current, view: "templates" }))}>
+            <Terminal aria-hidden="true" />
+            Templates
+          </button>
+          <button type="button" className={state.view === "settings" ? "selected" : ""} onClick={() => setState((current) => ({ ...current, view: "settings" }))}>
+            <Settings aria-hidden="true" />
+            Settings
+          </button>
+          <button type="button" className={state.view === "diagnostics" ? "selected" : ""} onClick={() => setState((current) => ({ ...current, view: "diagnostics" }))}>
+            <Shield aria-hidden="true" />
+            Diagnostics
+          </button>
+        </nav>
+
+        <section className="conversation-list">
+          <div className="section-title">History</div>
+          <button
+            type="button"
+            className="full-button"
+            onClick={() =>
+              setState((current) => ({
+                ...current,
+                activeThreadId: null,
+                activeTurnId: null,
+                messages: [],
+                activities: [],
+                changedFiles: [],
+                unifiedDiff: "",
+                turnStatus: "idle"
+              }))
+            }
+          >
+            <Play aria-hidden="true" />
+            New
+          </button>
+          {state.conversations.map((conversation) => (
+            <button
+              key={conversation.id}
+              type="button"
+              className={`conversation-row ${state.activeThreadId === conversation.id ? "selected" : ""}`}
+              onClick={() => {
+                if (!state.activeWorkspace) {
+                  return;
+                }
+                setState((current) => ({ ...current, activeThreadId: conversation.id, messages: [], activities: [] }));
+                sendCommand({
+                  type: "resume_thread",
+                  workspacePath: state.activeWorkspace.path,
+                  threadId: conversation.id,
+                  permissionMode: state.permissionMode,
+                  selectedModel: state.selectedModel
+                });
+              }}
+            >
+              <span>{conversation.title}</span>
+              <small>{conversation.preview}</small>
+            </button>
+          ))}
+        </section>
+      </aside>
+
+      <main className="main-pane">
+        <header className="topbar">
+          <div>
+            <h1>{state.activeWorkspace?.displayName ?? "No workspace selected"}</h1>
+            <p>{state.activeWorkspace?.path ?? "Select a folder to start local Codex work."}</p>
+          </div>
+          <div className="status-row">
+            <ModelPicker
+              models={state.models}
+              selectedModel={state.selectedModel}
+              loading={state.modelsLoading}
+              error={state.modelError}
+              onChange={(selectedModel) => void updateSelectedModel(selectedModel)}
+            />
+            <StatusPill tone={connectionTone}>UI {state.wsState}</StatusPill>
+            <StatusPill tone={codexTone}>Codex {state.bootstrap?.codexConnectionState ?? "unknown"}</StatusPill>
+            <StatusPill tone="neutral">{state.permissionMode}</StatusPill>
+            <StatusPill tone={state.turnStatus === "running" ? "active" : state.turnStatus === "failed" ? "danger" : "neutral"}>
+              {state.turnStatus}
+            </StatusPill>
+          </div>
+        </header>
+
+        {state.error ? (
+          <div className="error-banner">
+            <AlertTriangle aria-hidden="true" />
+            <span>{state.error}</span>
+            <button type="button" className="icon-button" onClick={() => setState((current) => ({ ...current, error: null }))}>
+              <X aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
+
+        {state.view === "conversation" ? (
+          <ConversationView
+            messages={state.messages}
+            activities={state.activities}
+            approvals={state.approvals}
+            pendingApproval={pendingApproval}
+            prompt={state.prompt}
+            steerPrompt={state.steerPrompt}
+            turnStatus={state.turnStatus}
+            canSend={Boolean(state.activeWorkspace) && state.wsState === "connected"}
+            onPromptChange={(prompt) => setState((current) => ({ ...current, prompt }))}
+            onSteerChange={(steerPrompt) => setState((current) => ({ ...current, steerPrompt }))}
+            onSend={startTurn}
+            onSteer={steerTurn}
+            onInterrupt={interruptTurn}
+            onDecision={decideApproval}
+          />
+        ) : null}
+
+        {state.view === "templates" ? (
+          <TemplatesView
+            templates={state.bootstrap?.templates ?? []}
+            workspaceName={state.activeWorkspace?.displayName ?? ""}
+            onUse={(template) =>
+              setState((current) => ({
+                ...current,
+                view: "conversation",
+                prompt: renderTemplate(template, {
+                  workspaceName: current.activeWorkspace?.displayName ?? "",
+                  objective: "",
+                  constraints: "",
+                  outputFormat: "Markdown",
+                  fileName: ""
+                })
+              }))
+            }
+          />
+        ) : null}
+
+        {state.view === "settings" ? (
+          <SettingsView
+            permissionMode={state.permissionMode}
+            onPermissionMode={(permissionMode) => setState((current) => ({ ...current, permissionMode }))}
+            theme={state.bootstrap?.preferences.theme ?? "system"}
+            onTheme={(theme) => void updateTheme(theme)}
+            models={state.models}
+            selectedModel={state.selectedModel}
+            modelsLoading={state.modelsLoading}
+            modelError={state.modelError}
+            onModelChange={(selectedModel) => void updateSelectedModel(selectedModel)}
+          />
+        ) : null}
+
+        {state.view === "diagnostics" ? (
+          <DiagnosticsView diagnostics={state.diagnostics} bootstrap={state.bootstrap} />
+        ) : null}
+      </main>
+    </div>
+  );
+}
+
+function ConversationView(props: {
+  messages: ConversationMessage[];
+  activities: ActivityItem[];
+  approvals: ApprovalRequestView[];
+  pendingApproval: ApprovalRequestView | undefined;
+  prompt: string;
+  steerPrompt: string;
+  turnStatus: TurnStatus;
+  canSend: boolean;
+  onPromptChange: (value: string) => void;
+  onSteerChange: (value: string) => void;
+  onSend: () => void;
+  onSteer: () => void;
+  onInterrupt: () => void;
+  onDecision: (approval: ApprovalRequestView, decision: "approve" | "reject" | "cancel") => void;
+}) {
+  const latestUser = useMemo(
+    () => [...props.messages].reverse().find((message) => message.role === "user"),
+    [props.messages]
+  );
+  const latestAssistant = useMemo(
+    () => [...props.messages].reverse().find((message) => message.role === "assistant"),
+    [props.messages]
+  );
+  const hasAssistantText = Boolean(latestAssistant?.text.trim());
+
+  return (
+    <div className={`conversation-layout turn-${props.turnStatus}`}>
+      <section className="answer-stage" aria-label="Codex response">
+        <TurnStatusBanner status={props.turnStatus} hasAssistantText={hasAssistantText} />
+        {latestUser ? (
+          <article className="message message-user last-instruction">
+            <div className="message-role">Instruction</div>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{latestUser.text}</ReactMarkdown>
+          </article>
+        ) : null}
+        {props.pendingApproval ? (
+          <ApprovalCard approval={props.pendingApproval} onDecision={props.onDecision} />
+        ) : null}
+        <article className="final-response-panel message-assistant">
+          <div className="final-response-header">
+            <div>
+              <span>{finalResponseLabel(props.turnStatus, hasAssistantText)}</span>
+              <strong>{finalResponseTitle(props.turnStatus, hasAssistantText)}</strong>
+            </div>
+            {props.turnStatus === "running" ? <Loader2 aria-hidden="true" className="spin" /> : null}
+          </div>
+          <div className="final-response-body">
+            {hasAssistantText && latestAssistant ? (
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{latestAssistant.text}</ReactMarkdown>
+            ) : (
+              <p className="muted">{emptyResponseText(props.turnStatus)}</p>
+            )}
+          </div>
+        </article>
+      </section>
+      <section className={`composer ${props.turnStatus === "completed" ? "composer-compact" : ""}`}>
+        {props.turnStatus === "running" || props.turnStatus === "waiting-for-approval" ? (
+          <div className="steer-row">
+            <textarea
+              value={props.steerPrompt}
+              onChange={(event) => props.onSteerChange(event.target.value)}
+              placeholder="Steer active turn"
+            />
+            <button type="button" className="icon-button" title="Send steering instruction" onClick={props.onSteer}>
+              <RefreshCw aria-hidden="true" />
+            </button>
+            <button type="button" className="icon-button danger" title="Interrupt turn" onClick={props.onInterrupt}>
+              <PauseCircle aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
+        <div className="prompt-row">
+          <textarea
+            value={props.prompt}
+            onChange={(event) => props.onPromptChange(event.target.value)}
+            placeholder="Send instructions to Codex"
+          />
+          <button type="button" className="send-button" disabled={!props.canSend || props.prompt.trim().length === 0} onClick={props.onSend}>
+            {props.turnStatus === "running" ? <Loader2 aria-hidden="true" className="spin" /> : <Send aria-hidden="true" />}
+            Send
+          </button>
+        </div>
+      </section>
+      <ActivityDrawer activities={props.activities} approvals={props.approvals} turnStatus={props.turnStatus} />
+    </div>
+  );
+}
+
+function TurnStatusBanner(props: { status: TurnStatus; hasAssistantText: boolean }) {
+  const statusCopy = statusBannerCopy(props.status, props.hasAssistantText);
+  return (
+    <div className={`turn-status-banner turn-status-${props.status}`}>
+      <div>
+        <span>{statusCopy.kicker}</span>
+        <strong>{statusCopy.title}</strong>
+      </div>
+      <p>{statusCopy.detail}</p>
+    </div>
+  );
+}
+
+function statusBannerCopy(status: TurnStatus, hasAssistantText: boolean): { kicker: string; title: string; detail: string } {
+  if (status === "running") {
+    return {
+      kicker: "Running",
+      title: "Codex is working",
+      detail: hasAssistantText ? "The response below is still streaming." : "Waiting for the first assistant output."
+    };
+  }
+  if (status === "waiting-for-approval") {
+    return {
+      kicker: "Action needed",
+      title: "Waiting for approval",
+      detail: "Review the approval request before Codex can continue."
+    };
+  }
+  if (status === "completed") {
+    return {
+      kicker: "Done",
+      title: "Completed",
+      detail: hasAssistantText ? "The final response is ready." : "Codex finished without returning assistant text."
+    };
+  }
+  if (status === "failed") {
+    return {
+      kicker: "Stopped",
+      title: "Failed",
+      detail: "Check Activity for the failing step."
+    };
+  }
+  if (status === "interrupted") {
+    return {
+      kicker: "Stopped",
+      title: "Interrupted",
+      detail: "The turn was interrupted before completion."
+    };
+  }
+  return {
+    kicker: "Ready",
+    title: "No active turn",
+    detail: "Send an instruction when you are ready to start."
+  };
+}
+
+function finalResponseLabel(status: TurnStatus, hasAssistantText: boolean): string {
+  if (status === "completed") {
+    return "Final response";
+  }
+  if (status === "running" || status === "waiting-for-approval") {
+    return hasAssistantText ? "Response in progress" : "Response";
+  }
+  return "Assistant response";
+}
+
+function finalResponseTitle(status: TurnStatus, hasAssistantText: boolean): string {
+  if (status === "completed") {
+    return hasAssistantText ? "Ready to read" : "No response text";
+  }
+  if (status === "running") {
+    return hasAssistantText ? "Streaming now" : "Waiting for output";
+  }
+  if (status === "waiting-for-approval") {
+    return "Paused for approval";
+  }
+  return hasAssistantText ? "Latest answer" : "Nothing yet";
+}
+
+function emptyResponseText(status: TurnStatus): string {
+  if (status === "running") {
+    return "Codex has not returned assistant text yet.";
+  }
+  if (status === "completed") {
+    return "No final response text was returned.";
+  }
+  return "No assistant response in this conversation yet.";
+}
+
+function ApprovalCard(props: {
+  approval: ApprovalRequestView;
+  onDecision: (approval: ApprovalRequestView, decision: "approve" | "reject" | "cancel") => void;
+}) {
+  return (
+    <article className="approval-card">
+      <div>
+        <h2>{props.approval.title}</h2>
+        <p>{props.approval.action}</p>
+        {props.approval.target ? <code>{props.approval.target}</code> : null}
+        {props.approval.reason ? <small>{props.approval.reason}</small> : null}
+      </div>
+      <div className="approval-actions">
+        <button type="button" onClick={() => props.onDecision(props.approval, "approve")}>
+          <Check aria-hidden="true" />
+          Approve
+        </button>
+        <button type="button" className="danger" onClick={() => props.onDecision(props.approval, "reject")}>
+          <X aria-hidden="true" />
+          Reject
+        </button>
+      </div>
+    </article>
+  );
+}
+
+function ActivityDrawer(props: { activities: ActivityItem[]; approvals: ApprovalRequestView[]; turnStatus: TurnStatus }) {
+  const visibleItems = useMemo(
+    () => props.activities.filter((item) => !isReasoningActivity(item)).slice(-30).reverse(),
+    [props.activities]
+  );
+  const reasoningCount = props.activities.filter(isReasoningActivity).length;
+  const runningCount =
+    props.activities.filter((item) => item.status === "running" || item.status === "waiting").length +
+    props.approvals.filter((approval) => approval.status === "pending").length;
+  const activityLabel = runningCount > 0
+    ? `${runningCount} active step${runningCount === 1 ? "" : "s"}`
+    : `${props.activities.length + props.approvals.length} recorded step${props.activities.length + props.approvals.length === 1 ? "" : "s"}`;
+  return (
+    <details className="activity-drawer" open={props.turnStatus === "running" || props.turnStatus === "waiting-for-approval"}>
+      <summary className="activity-summary">
+        <div>
+          <h2>Activity</h2>
+          <span>{activityLabel}</span>
+        </div>
+        {reasoningCount > 0 ? <small>{reasoningCount} internal update{reasoningCount === 1 ? "" : "s"} hidden</small> : null}
+      </summary>
+      <div className="activity-list">
+        {visibleItems.length === 0 && props.approvals.length === 0 ? <p className="muted">No activity for this turn.</p> : null}
+        {visibleItems.map((item) => (
+          <details key={item.id} className="activity-item">
+            <summary>
+              <span>{item.kind}</span>
+              <strong title={item.title}>{compactActivityTitle(item.title)}</strong>
+              <StatusPill tone={item.status === "failed" || item.status === "rejected" ? "danger" : item.status === "running" ? "active" : "neutral"}>
+                {item.status}
+              </StatusPill>
+            </summary>
+            {item.cwd ? <code>{item.cwd}</code> : null}
+            {item.detail ? <pre>{item.detail}</pre> : null}
+            {item.output ? <pre>{item.output}</pre> : null}
+          </details>
+        ))}
+        {props.approvals.map((approval) => (
+          <div key={approval.id} className="activity-item approval-history">
+            <span>{approval.kind}</span>
+            <strong>{approval.action}</strong>
+            <StatusPill tone={approval.status === "approved" ? "good" : approval.status === "pending" ? "warning" : "danger"}>
+              {approval.status}
+            </StatusPill>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
+function isReasoningActivity(item: ActivityItem): boolean {
+  return item.title.toLowerCase() === "reasoning";
+}
+
+function compactActivityTitle(value: string): string {
+  const compact = value.trim().replace(/\s+/g, " ");
+  return compact.length > 110 ? `${compact.slice(0, 107)}...` : compact;
+}
+
+function ModelPicker(props: {
+  models: ModelOption[];
+  selectedModel: string | null;
+  loading: boolean;
+  error: string | null;
+  onChange: (selectedModel: string | null) => void;
+}) {
+  const selectedModelIsListed = props.models.some((model) => model.value === props.selectedModel);
+  return (
+    <label className="model-picker" title={props.error ?? undefined}>
+      <span>Model</span>
+      <select
+        aria-label="Model"
+        value={props.selectedModel ?? ""}
+        onChange={(event) => props.onChange(event.currentTarget.value || null)}
+        disabled={props.loading && props.models.length === 0}
+      >
+        <option value="">{props.loading && props.models.length === 0 ? "Loading models..." : "Use Codex default"}</option>
+        {props.selectedModel && !selectedModelIsListed ? (
+          <option value={props.selectedModel}>{props.selectedModel}</option>
+        ) : null}
+        {props.models.map((model) => (
+          <option key={model.id || model.value} value={model.value}>
+            {model.displayName}{model.isDefault ? " · default" : ""}
+          </option>
+        ))}
+      </select>
+      {props.error ? <small>Model list unavailable</small> : null}
+    </label>
+  );
+}
+
+function TemplatesView(props: {
+  templates: PromptTemplate[];
+  workspaceName: string;
+  onUse: (template: PromptTemplate) => void;
+}) {
+  return (
+    <section className="template-grid">
+      {props.templates.map((template) => (
+        <article key={template.id} className="template-card">
+          <h2>{template.name}</h2>
+          <p>{template.description}</p>
+          <button type="button" onClick={() => props.onUse(template)} disabled={!props.workspaceName}>
+            Use
+          </button>
+        </article>
+      ))}
+    </section>
+  );
+}
+
+function SettingsView(props: {
+  permissionMode: PermissionMode;
+  onPermissionMode: (mode: PermissionMode) => void;
+  theme: "system" | "light" | "dark";
+  onTheme: (theme: "system" | "light" | "dark") => void;
+  models: ModelOption[];
+  selectedModel: string | null;
+  modelsLoading: boolean;
+  modelError: string | null;
+  onModelChange: (selectedModel: string | null) => void;
+}) {
+  return (
+    <section className="settings-grid">
+      <div className="setting-row">
+        <h2>Model</h2>
+        <ModelPicker
+          models={props.models}
+          selectedModel={props.selectedModel}
+          loading={props.modelsLoading}
+          error={props.modelError}
+          onChange={props.onModelChange}
+        />
+      </div>
+      <div className="setting-row">
+        <h2>Permissions</h2>
+        <div className="segmented">
+          <button type="button" className={props.permissionMode === "workspace-write" ? "selected" : ""} onClick={() => props.onPermissionMode("workspace-write")}>
+            workspace-write
+          </button>
+          <button type="button" className={props.permissionMode === "read-only" ? "selected" : ""} onClick={() => props.onPermissionMode("read-only")}>
+            read-only
+          </button>
+        </div>
+      </div>
+      <div className="setting-row">
+        <h2>Theme</h2>
+        <div className="segmented">
+          <button type="button" className={props.theme === "system" ? "selected" : ""} onClick={() => props.onTheme("system")}>
+            <Square aria-hidden="true" />
+            System
+          </button>
+          <button type="button" className={props.theme === "light" ? "selected" : ""} onClick={() => props.onTheme("light")}>
+            <Sun aria-hidden="true" />
+            Light
+          </button>
+          <button type="button" className={props.theme === "dark" ? "selected" : ""} onClick={() => props.onTheme("dark")}>
+            <Moon aria-hidden="true" />
+            Dark
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function DiagnosticsView(props: { diagnostics: DiagnosticsEntry[]; bootstrap: BootstrapPayload | null }) {
+  return (
+    <section className="diagnostics">
+      <div className="diagnostic-summary">
+        <div>
+          <span>Version</span>
+          <strong>{props.bootstrap?.appVersion ?? "unknown"}</strong>
+        </div>
+        <div>
+          <span>Codex</span>
+          <strong>{props.bootstrap?.codexVersion ?? "missing"}</strong>
+        </div>
+        <div>
+          <span>Controller</span>
+          <strong>{props.bootstrap?.controllerHost ?? "unknown"}</strong>
+        </div>
+      </div>
+      {props.diagnostics.map((entry) => (
+        <article key={entry.id} className={`diagnostic diagnostic-${entry.level}`}>
+          <strong>{entry.message}</strong>
+          {entry.detail ? <pre>{entry.detail}</pre> : null}
+        </article>
+      ))}
+    </section>
+  );
+}
+
+function reduceEvent(state: AppState, event: ControllerEvent): AppState {
+  if (event.type === "connection") {
+    return state.bootstrap
+      ? {
+          ...state,
+          bootstrap: { ...state.bootstrap, codexConnectionState: event.state }
+        }
+      : state;
+  }
+  if (event.type === "thread_started") {
+    return {
+      ...state,
+      activeThreadId: event.conversation.id,
+      conversations: upsertConversation(state.conversations, event.conversation)
+    };
+  }
+  if (event.type === "turn_state") {
+    return {
+      ...state,
+      activeThreadId: event.threadId ?? state.activeThreadId,
+      activeTurnId: event.turnId ?? state.activeTurnId,
+      turnStatus: event.status
+    };
+  }
+  if (event.type === "message") {
+    return { ...state, messages: upsertMessage(state.messages, event.message) };
+  }
+  if (event.type === "message_delta") {
+    return { ...state, messages: appendMessageDelta(state.messages, event.id, event.delta) };
+  }
+  if (event.type === "activity") {
+    return { ...state, activities: upsertActivity(state.activities, event.item) };
+  }
+  if (event.type === "activity_output") {
+    return { ...state, activities: appendActivityOutput(state.activities, event.id, event.delta) };
+  }
+  if (event.type === "approval_requested") {
+    return {
+      ...state,
+      turnStatus: "waiting-for-approval",
+      approvals: upsertApproval(state.approvals, event.approval)
+    };
+  }
+  if (event.type === "approval_resolved") {
+    return {
+      ...state,
+      approvals: state.approvals.map((approval) =>
+        approval.id === event.approvalId ? { ...approval, status: event.status } : approval
+      )
+    };
+  }
+  if (event.type === "diff_updated") {
+    return { ...state, unifiedDiff: event.diff.unifiedDiff, changedFiles: event.diff.files };
+  }
+  if (event.type === "changed_files") {
+    return {
+      ...state,
+      changedFiles: event.files,
+      unifiedDiff: event.unifiedDiff ?? state.unifiedDiff
+    };
+  }
+  if (event.type === "diagnostic") {
+    return { ...state, diagnostics: [...state.diagnostics, event.entry].slice(-100) };
+  }
+  return state;
+}
+
+function upsertConversation(conversations: ConversationSummary[], next: ConversationSummary): ConversationSummary[] {
+  return [next, ...conversations.filter((conversation) => conversation.id !== next.id)];
+}
+
+function upsertWorkspace(workspaces: WorkspaceInfo[], next: WorkspaceInfo): WorkspaceInfo[] {
+  return [next, ...workspaces.filter((workspace) => workspace.path !== next.path)].slice(0, 20);
+}
+
+function upsertMessage(messages: ConversationMessage[], next: ConversationMessage): ConversationMessage[] {
+  const index = messages.findIndex((message) => message.id === next.id);
+  if (index < 0) {
+    if (next.role === "user") {
+      const optimisticIndex = messages.findIndex(
+        (message) =>
+          message.id.startsWith("local-") &&
+          message.role === "user" &&
+          normalizeMessageText(message.text) === normalizeMessageText(next.text)
+      );
+      if (optimisticIndex >= 0) {
+        const copy = [...messages];
+        copy[optimisticIndex] = next;
+        return copy;
+      }
+    }
+    return [...messages, next];
+  }
+  const copy = [...messages];
+  copy[index] = next;
+  return copy;
+}
+
+function normalizeMessageText(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function appendMessageDelta(messages: ConversationMessage[], id: string, delta: string): ConversationMessage[] {
+  const index = messages.findIndex((message) => message.id === id);
+  if (index < 0) {
+    return [...messages, { id, role: "assistant", text: delta, createdAt: Date.now(), streaming: true }];
+  }
+  return messages.map((message) =>
+    message.id === id ? { ...message, text: `${message.text}${delta}`, streaming: true } : message
+  );
+}
+
+function upsertActivity(activities: ActivityItem[], next: ActivityItem): ActivityItem[] {
+  const index = activities.findIndex((activity) => activity.id === next.id);
+  if (index < 0) {
+    return [...activities, next];
+  }
+  const copy = [...activities];
+  copy[index] = { ...copy[index], ...next, output: next.output ?? copy[index]?.output };
+  return copy;
+}
+
+function appendActivityOutput(activities: ActivityItem[], id: string, delta: string): ActivityItem[] {
+  return activities.map((activity) =>
+    activity.id === id ? { ...activity, output: `${activity.output ?? ""}${delta}` } : activity
+  );
+}
+
+function upsertApproval(approvals: ApprovalRequestView[], next: ApprovalRequestView): ApprovalRequestView[] {
+  const index = approvals.findIndex((approval) => approval.id === next.id);
+  if (index < 0) {
+    return [next, ...approvals];
+  }
+  const copy = [...approvals];
+  copy[index] = next;
+  return copy;
+}
+
+async function awaitSafeText(response: Response): Promise<string> {
+  try {
+    return await response.text();
+  } catch {
+    return response.statusText;
+  }
+}

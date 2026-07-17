@@ -1,0 +1,59 @@
+{
+  "name": "codex-local-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local browser UI wrapper for the installed Codex CLI.",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "generate:protocol": "codex app-server generate-ts --out packages/protocol-generated/src && codex app-server generate-json-schema --out packages/protocol-generated/schema",
+    "build:packages": "tsc -b packages/protocol-generated packages/shared packages/protocol-adapter packages/ui",
+    "build": "npm run build:packages && npm run build -w apps/web && npm run build -w apps/controller",
+    "dev": "npm run build:packages && npm run build -w apps/web && npm run dev -w apps/controller",
+    "start": "npm run start -w apps/controller",
+    "typecheck": "tsc -b",
+    "test": "vitest run",
+    "test:unit": "vitest run packages tests/security",
+    "test:integration": "vitest run tests/integration",
+    "test:e2e": "playwright test",
+    "lint": "eslint .",
+    "verify:env": "tsx scripts/verify-environment.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.32.0",
+    "@playwright/test": "^1.54.1",
+    "@types/cookie": "^0.6.0",
+    "@types/diff": "^5.2.3",
+    "@types/express": "^5.0.3",
+    "@types/node": "^20.19.9",
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.7.0",
+    "eslint": "^9.32.0",
+    "globals": "^15.15.0",
+    "playwright": "^1.54.1",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.38.0",
+    "vite": "^7.0.5",
+    "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "cookie": "^1.0.2",
+    "diff": "^8.0.2",
+    "express": "^5.1.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.1.0",
+    "react-diff-viewer-continued": "^4.0.5",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "ws": "^8.18.3",
+    "zod": "^3.25.76"
+  }
+}
+

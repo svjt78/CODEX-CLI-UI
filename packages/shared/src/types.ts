@@ -1,0 +1,204 @@
+export type PermissionMode = "read-only" | "workspace-write";
+
+export type CodexConnectionState =
+  | "starting"
+  | "initializing"
+  | "ready"
+  | "unavailable"
+  | "crashed"
+  | "auth-required";
+
+export type TurnStatus =
+  | "idle"
+  | "running"
+  | "waiting-for-approval"
+  | "interrupted"
+  | "failed"
+  | "completed";
+
+export type ThemePreference = "system" | "light" | "dark";
+
+export interface WorkspaceInfo {
+  path: string;
+  displayName: string;
+  isGitRepository: boolean;
+  warning?: string | undefined;
+}
+
+export interface ConversationSummary {
+  id: string;
+  workspacePath: string;
+  title: string;
+  preview: string;
+  updatedAt: number;
+  archived: boolean;
+}
+
+export type MessageRole = "user" | "assistant" | "system";
+
+export interface ConversationMessage {
+  id: string;
+  role: MessageRole;
+  text: string;
+  createdAt: number;
+  streaming?: boolean | undefined;
+}
+
+export type ActivityKind =
+  | "status"
+  | "command"
+  | "tool"
+  | "file"
+  | "approval"
+  | "warning"
+  | "error";
+
+export interface ActivityItem {
+  id: string;
+  kind: ActivityKind;
+  title: string;
+  status: "pending" | "running" | "waiting" | "completed" | "failed" | "rejected";
+  detail?: string | undefined;
+  cwd?: string | undefined;
+  output?: string | undefined;
+  startedAt?: number | undefined;
+  completedAt?: number | undefined;
+  durationMs?: number | undefined;
+}
+
+export type ChangedFileStatus = "created" | "modified" | "renamed" | "deleted";
+
+export interface ChangedFile {
+  path: string;
+  previousPath?: string | undefined;
+  status: ChangedFileStatus;
+  additions?: number | undefined;
+  deletions?: number | undefined;
+}
+
+export interface TurnDiff {
+  turnId: string;
+  unifiedDiff: string;
+  files: ChangedFile[];
+}
+
+export type ApprovalKind = "command" | "file-change" | "permissions" | "tool" | "other";
+
+export interface ApprovalRequestView {
+  id: string;
+  protocolRequestId: string | number;
+  kind: ApprovalKind;
+  threadId?: string | undefined;
+  turnId?: string | undefined;
+  itemId?: string | undefined;
+  title: string;
+  action: string;
+  target?: string | undefined;
+  reason?: string | undefined;
+  scope?: string | undefined;
+  status: "pending" | "approved" | "rejected" | "cancelled";
+  raw: unknown;
+  createdAt: number;
+}
+
+export interface DiagnosticsEntry {
+  id: string;
+  level: "info" | "warning" | "error";
+  message: string;
+  detail?: string | undefined;
+  createdAt: number;
+}
+
+export interface AppPreferences {
+  theme: ThemePreference;
+  permissionMode: PermissionMode;
+  externalEditor: "code" | "default";
+  developerMode: boolean;
+  selectedModel: string | null;
+}
+
+export interface ModelOption {
+  id: string;
+  value: string;
+  displayName: string;
+  description: string;
+  isDefault: boolean;
+  hidden: boolean;
+  supportsPersonality: boolean;
+  supportedReasoningEfforts: string[];
+}
+
+export interface PromptTemplate {
+  id: string;
+  name: string;
+  description: string;
+  body: string;
+  variables: string[];
+  builtIn: boolean;
+  updatedAt: number;
+}
+
+export interface BootstrapPayload {
+  appVersion: string;
+  controllerHost: string;
+  codexVersion: string | null;
+  codexConnectionState: CodexConnectionState;
+  recentWorkspaces: WorkspaceInfo[];
+  preferences: AppPreferences;
+  templates: PromptTemplate[];
+  diagnostics: DiagnosticsEntry[];
+}
+
+export type ControllerEvent =
+  | { type: "connection"; state: CodexConnectionState; detail?: string | undefined }
+  | { type: "thread_started"; conversation: ConversationSummary }
+  | {
+      type: "turn_state";
+      threadId?: string | undefined;
+      turnId?: string | undefined;
+      status: TurnStatus;
+      detail?: string | undefined;
+    }
+  | { type: "message"; message: ConversationMessage }
+  | {
+      type: "message_delta";
+      id: string;
+      threadId?: string | undefined;
+      turnId?: string | undefined;
+      delta: string;
+    }
+  | { type: "activity"; item: ActivityItem }
+  | { type: "activity_output"; id: string; delta: string }
+  | { type: "approval_requested"; approval: ApprovalRequestView }
+  | { type: "approval_resolved"; approvalId: string; status: ApprovalRequestView["status"] }
+  | { type: "diff_updated"; diff: TurnDiff }
+  | { type: "changed_files"; turnId: string; files: ChangedFile[]; unifiedDiff?: string }
+  | { type: "diagnostic"; entry: DiagnosticsEntry };
+
+export type ClientCommand =
+  | {
+      type: "start_turn";
+      workspacePath: string;
+      threadId?: string | undefined;
+      prompt: string;
+      permissionMode: PermissionMode;
+      selectedModel?: string | null | undefined;
+    }
+  | {
+      type: "resume_thread";
+      workspacePath: string;
+      threadId: string;
+      permissionMode: PermissionMode;
+      selectedModel?: string | null | undefined;
+    }
+  | { type: "steer_turn"; threadId: string; turnId: string; prompt: string }
+  | { type: "interrupt_turn"; threadId: string; turnId: string }
+  | { type: "approval_decision"; approvalId: string; decision: "approve" | "reject" | "cancel" };
+
+export interface RedactedDiagnosticReport {
+  appVersion: string;
+  codexVersion: string | null;
+  connectionState: CodexConnectionState;
+  workspacePath: string | null;
+  diagnostics: DiagnosticsEntry[];
+}

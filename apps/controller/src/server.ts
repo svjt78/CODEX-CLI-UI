@@ -1,0 +1,491 @@
+import { createServer, type IncomingMessage } from "node:http";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import cookie from "cookie";
+import express, { type NextFunction, type Request, type Response } from "express";
+import { WebSocketServer, type WebSocket } from "ws";
+import { z } from "zod";
+import type {
+  BootstrapPayload,
+  ClientCommand,
+  ConversationSummary,
+  ControllerEvent,
+  RedactedDiagnosticReport
+} from "@codex-local/shared";
+import { redactRecord } from "@codex-local/shared";
+import { CodexProcess } from "./services/codexProcess.js";
+import { StateStore } from "./services/stateStore.js";
+import {
+  openDefault,
+  openInVSCode,
+  pickFolderNative,
+  revealInFinder,
+  validateWorkspace
+} from "./services/workspace.js";
+import { clientErrorMessage, isLoopbackHost } from "./util/http.js";
+import { createSessionSecret, secureId } from "./util/ids.js";
+
+const appVersion = "0.1.0";
+const cookieName = "clw_session";
+
+const workspacePathSchema = z.object({ path: z.string().min(1) });
+const fileActionSchema = z.object({
+  workspacePath: z.string().min(1),
+  path: z.string().optional()
+});
+const preferencesSchema = z.object({
+  theme: z.enum(["system", "light", "dark"]).optional(),
+  permissionMode: z.enum(["read-only", "workspace-write"]).optional(),
+  externalEditor: z.enum(["code", "default"]).optional(),
+  developerMode: z.boolean().optional(),
+  selectedModel: z.string().nullable().optional()
+});
+
+export interface ControllerServerOptions {
+  port: number;
+  host: "127.0.0.1";
+}
+
+export async function createControllerServer(options: ControllerServerOptions) {
+  const sessionSecret = createSessionSecret();
+  const app = express();
+  const httpServer = createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+  const stateStore = new StateStore();
+  const codex = new CodexProcess();
+  const clients = new Set<WebSocket>();
+
+  codex.subscribe((event) => {
+    void persistDiagnostic(stateStore, event);
+    broadcast(clients, event);
+  });
+
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "1mb" }));
+  app.use((req, res, next) => {
+    res.setHeader("Content-Security-Policy", [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data:",
+      "font-src 'self'",
+      "connect-src 'self' ws://127.0.0.1:* ws://localhost:*",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "frame-ancestors 'none'"
+    ].join("; "));
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    next();
+  });
+
+  app.get("/api/health", (_req, res) => {
+    res.json({
+      ok: true,
+      appVersion,
+      codexConnectionState: codex.state,
+      codexVersion: codex.codexVersion
+    });
+  });
+
+  app.get("/api/bootstrap", async (req, res, next) => {
+    try {
+      if (!isLoopbackHost(req.get("host"))) {
+        res.status(403).json({ error: "Controller is local-only." });
+        return;
+      }
+      setSessionCookie(res, sessionSecret);
+      if (!codex.codexVersion) {
+        await codex.detectVersion();
+      }
+      const state = await stateStore.load();
+      const payload: BootstrapPayload = {
+        appVersion,
+        controllerHost: `${options.host}:${options.port}`,
+        codexVersion: codex.codexVersion,
+        codexConnectionState: codex.state,
+        recentWorkspaces: state.recentWorkspaces,
+        preferences: state.preferences,
+        templates: state.templates,
+        diagnostics: state.diagnostics
+      };
+      res.json(payload);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.use("/api", requireSession(sessionSecret));
+
+  app.post("/api/workspaces/validate", async (req, res, next) => {
+    try {
+      const { path } = workspacePathSchema.parse(req.body);
+      const workspace = await validateWorkspace(path);
+      await stateStore.addRecentWorkspace(workspace);
+      res.json(workspace);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/workspaces/pick", async (_req, res, next) => {
+    try {
+      const selected = await pickFolderNative();
+      if (!selected) {
+        res.json({ cancelled: true });
+        return;
+      }
+      const workspace = await validateWorkspace(selected);
+      await stateStore.addRecentWorkspace(workspace);
+      res.json({ cancelled: false, workspace });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/workspaces/recent", async (_req, res, next) => {
+    try {
+      const state = await stateStore.load();
+      res.json({ workspaces: state.recentWorkspaces });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.delete("/api/workspaces/recent", async (req, res, next) => {
+    try {
+      const { path } = workspacePathSchema.parse(req.body);
+      await stateStore.removeRecentWorkspace(path);
+      res.json({ ok: true });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/models", async (_req, res, next) => {
+    try {
+      res.json({ models: await codex.listModels() });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/conversations", async (req, res, next) => {
+    try {
+      const workspacePath = String(req.query.workspacePath ?? "");
+      const workspace = await validateWorkspace(workspacePath);
+      const result = await codex.listThreads(workspace.path);
+      const conversations: ConversationSummary[] = result.data.map((thread) => ({
+        id: thread.id,
+        workspacePath: thread.cwd,
+        title: thread.name ?? firstLine(thread.preview ?? "") ?? "Untitled conversation",
+        preview: thread.preview ?? "",
+        updatedAt: (thread.updatedAt ?? Date.now() / 1000) * 1000,
+        archived: false
+      }));
+      res.json({ conversations });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch("/api/preferences", async (req, res, next) => {
+    try {
+      const preferences = preferencesSchema.parse(req.body);
+      res.json({ preferences: await stateStore.updatePreferences(preferences) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/diagnostics/report", async (req, res, next) => {
+    try {
+      const workspacePath = typeof req.query.workspacePath === "string" ? req.query.workspacePath : null;
+      const state = await stateStore.load();
+      const report: RedactedDiagnosticReport = {
+        appVersion,
+        codexVersion: codex.codexVersion,
+        connectionState: codex.state,
+        workspacePath,
+        diagnostics: state.diagnostics
+      };
+      res.json(redactRecord(report as unknown as Record<string, unknown>));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/files/open", async (req, res, next) => {
+    try {
+      const { workspacePath, path } = fileActionSchema.required({ path: true }).parse(req.body);
+      await openDefault(workspacePath, path);
+      res.json({ ok: true });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/files/reveal", async (req, res, next) => {
+    try {
+      const { workspacePath, path } = fileActionSchema.required({ path: true }).parse(req.body);
+      await revealInFinder(workspacePath, path);
+      res.json({ ok: true });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/files/open-code", async (req, res, next) => {
+    try {
+      const { workspacePath, path } = fileActionSchema.parse(req.body);
+      await openInVSCode(workspacePath, path);
+      res.json({ ok: true });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  const staticDir = resolve(dirname(fileURLToPath(import.meta.url)), "../../web/dist");
+  if (existsSync(staticDir)) {
+    app.use(express.static(staticDir, { index: false }));
+    app.get(/.*/, (_req, res) => {
+      res.sendFile(join(staticDir, "index.html"));
+    });
+  } else {
+    app.get("/", (_req, res) => {
+      res
+        .status(503)
+        .type("text/plain")
+        .send("The web app has not been built yet. Run `npm run build -w apps/web`.");
+    });
+  }
+
+  app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const status = error instanceof z.ZodError ? 400 : 500;
+    res.status(status).json({ error: clientErrorMessage(error) });
+  });
+
+  httpServer.on("upgrade", (request, socket, head) => {
+    if (!request.url?.startsWith("/ws")) {
+      socket.destroy();
+      return;
+    }
+    if (!isAllowedWsOrigin(request, options.port) || !hasValidSession(request, sessionSecret)) {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit("connection", ws, request);
+    });
+  });
+
+  wss.on("connection", (ws) => {
+    clients.add(ws);
+    send(ws, { type: "connection", state: codex.state });
+    ws.on("message", (data) => {
+      void handleClientMessage(codex, ws, data.toString("utf8"));
+    });
+    ws.on("close", () => {
+      clients.delete(ws);
+    });
+  });
+
+  return {
+    app,
+    httpServer,
+    codex,
+    async listen() {
+      await new Promise<void>((resolveListen) => {
+        httpServer.listen(options.port, options.host, resolveListen);
+      });
+    },
+    close() {
+      codex.stop();
+      wss.close();
+      httpServer.close();
+    }
+  };
+}
+
+async function handleClientMessage(codex: CodexProcess, ws: WebSocket, raw: string): Promise<void> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    send(ws, diagnosticEvent("Invalid browser message", "Message was not valid JSON."));
+    return;
+  }
+  const command = parseClientCommand(parsed);
+  if (!command) {
+    send(ws, diagnosticEvent("Unsupported browser message", "The controller ignored an unknown command."));
+    return;
+  }
+  try {
+    if (command.type === "start_turn") {
+      const workspace = await validateWorkspace(command.workspacePath);
+      const result = await codex.startTurn({
+        workspacePath: workspace.path,
+        threadId: command.threadId,
+        prompt: command.prompt,
+        permissionMode: command.permissionMode,
+        selectedModel: command.selectedModel
+      });
+      send(ws, {
+        type: "turn_state",
+        threadId: result.threadId,
+        turnId: result.turnId,
+        status: "running"
+      });
+      return;
+    }
+    if (command.type === "resume_thread") {
+      const workspace = await validateWorkspace(command.workspacePath);
+      await codex.resumeThread(command.threadId, workspace.path, command.permissionMode, command.selectedModel);
+      send(ws, {
+        type: "turn_state",
+        threadId: command.threadId,
+        status: "idle",
+        detail: "Conversation resumed."
+      });
+      return;
+    }
+    if (command.type === "steer_turn") {
+      await codex.steerTurn(command.threadId, command.turnId, command.prompt);
+      return;
+    }
+    if (command.type === "interrupt_turn") {
+      await codex.interruptTurn(command.threadId, command.turnId);
+      send(ws, {
+        type: "turn_state",
+        threadId: command.threadId,
+        turnId: command.turnId,
+        status: "interrupted"
+      });
+      return;
+    }
+    if (command.type === "approval_decision") {
+      await codex.respondToApproval(command.approvalId, command.decision);
+    }
+  } catch (error) {
+    send(ws, diagnosticEvent("Controller command failed", clientErrorMessage(error)));
+  }
+}
+
+function parseClientCommand(value: unknown): ClientCommand | null {
+  const schema = z.discriminatedUnion("type", [
+    z.object({
+      type: z.literal("start_turn"),
+      workspacePath: z.string().min(1),
+      threadId: z.string().optional(),
+      prompt: z.string().min(1),
+      permissionMode: z.enum(["read-only", "workspace-write"]),
+      selectedModel: z.string().nullable().optional()
+    }),
+    z.object({
+      type: z.literal("resume_thread"),
+      workspacePath: z.string().min(1),
+      threadId: z.string().min(1),
+      permissionMode: z.enum(["read-only", "workspace-write"]),
+      selectedModel: z.string().nullable().optional()
+    }),
+    z.object({
+      type: z.literal("steer_turn"),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1),
+      prompt: z.string().min(1)
+    }),
+    z.object({
+      type: z.literal("interrupt_turn"),
+      threadId: z.string().min(1),
+      turnId: z.string().min(1)
+    }),
+    z.object({
+      type: z.literal("approval_decision"),
+      approvalId: z.string().min(1),
+      decision: z.enum(["approve", "reject", "cancel"])
+    })
+  ]);
+  const result = schema.safeParse(value);
+  return result.success ? result.data : null;
+}
+
+function setSessionCookie(res: Response, sessionSecret: string): void {
+  res.setHeader(
+    "Set-Cookie",
+    cookie.serialize(cookieName, sessionSecret, {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: false,
+      path: "/",
+      maxAge: 60 * 60 * 12
+    })
+  );
+}
+
+function requireSession(sessionSecret: string) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!isLoopbackHost(req.get("host"))) {
+      res.status(403).json({ error: "Controller is local-only." });
+      return;
+    }
+    if (!hasValidSession(req, sessionSecret)) {
+      res.status(401).json({ error: "Controller session is not established. Reload the local app." });
+      return;
+    }
+    next();
+  };
+}
+
+function hasValidSession(req: Request | IncomingMessage, sessionSecret: string): boolean {
+  const cookieHeader = req.headers.cookie;
+  const header = Array.isArray(cookieHeader) ? cookieHeader.join("; ") : cookieHeader;
+  const parsed = cookie.parse(header ?? "");
+  return parsed[cookieName] === sessionSecret;
+}
+
+function isAllowedWsOrigin(request: IncomingMessage, port: number): boolean {
+  const origin = request.headers.origin;
+  if (!origin) {
+    return false;
+  }
+  return origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
+}
+
+function broadcast(clients: Set<WebSocket>, event: ControllerEvent): void {
+  for (const client of clients) {
+    send(client, event);
+  }
+}
+
+function send(ws: WebSocket, event: ControllerEvent): void {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(event));
+  }
+}
+
+function diagnosticEvent(message: string, detail: string): ControllerEvent {
+  return {
+    type: "diagnostic",
+    entry: {
+      id: secureId("browser"),
+      level: "error",
+      message,
+      detail,
+      createdAt: Date.now()
+    }
+  };
+}
+
+async function persistDiagnostic(stateStore: StateStore, event: ControllerEvent): Promise<void> {
+  if (event.type === "diagnostic") {
+    await stateStore.addDiagnostic(event.entry);
+  }
+}
+
+function firstLine(value: string): string | null {
+  const line = value.split(/\r?\n/, 1)[0]?.trim();
+  return line && line.length > 0 ? line : null;
+}

@@ -1,0 +1,12 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/protocol-generated" },
+    { "path": "packages/shared" },
+    { "path": "packages/protocol-adapter" },
+    { "path": "packages/ui" },
+    { "path": "apps/controller" },
+    { "path": "apps/web" }
+  ]
+}
+
