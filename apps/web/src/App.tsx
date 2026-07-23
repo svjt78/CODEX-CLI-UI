@@ -35,6 +35,7 @@ import type {
   ModelOption,
   PermissionMode,
   PromptTemplate,
+  RunMode,
   TurnStatus,
   WorkspaceInfo
 } from "@codex-local/shared";
@@ -63,6 +64,9 @@ interface AppState {
   prompt: string;
   steerPrompt: string;
   permissionMode: PermissionMode;
+  runMode: RunMode | null;
+  runModeSelecting: boolean;
+  runModeError: string | null;
   view: View;
   diagnostics: DiagnosticsEntry[];
   error: string | null;
@@ -89,6 +93,9 @@ const initialState: AppState = {
   prompt: "",
   steerPrompt: "",
   permissionMode: "workspace-write",
+  runMode: null,
+  runModeSelecting: false,
+  runModeError: null,
   view: "conversation",
   diagnostics: [],
   error: null
@@ -115,10 +122,13 @@ export function App() {
           bootstrap: payload,
           permissionMode: payload.preferences.permissionMode,
           selectedModel: payload.preferences.selectedModel ?? null,
+          runMode: payload.runMode,
           diagnostics: payload.diagnostics
         }));
-        void loadModels();
-        connectWebSocket();
+        if (payload.runMode) {
+          void loadModels();
+          connectWebSocket();
+        }
       } catch (error) {
         setState((current) => ({
           ...current,
@@ -149,6 +159,12 @@ export function App() {
         : "neutral";
 
   function connectWebSocket() {
+    if (
+      wsRef.current?.readyState === WebSocket.CONNECTING ||
+      wsRef.current?.readyState === WebSocket.OPEN
+    ) {
+      return;
+    }
     const protocol = window.location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${protocol}://${window.location.host}/ws`);
     wsRef.current = ws;
@@ -170,6 +186,46 @@ export function App() {
       return;
     }
     wsRef.current.send(JSON.stringify(command));
+  }
+
+  async function selectRunMode(runMode: RunMode) {
+    if (state.runMode || state.runModeSelecting) {
+      return;
+    }
+    setState((current) => ({
+      ...current,
+      runModeSelecting: true,
+      runModeError: null
+    }));
+    try {
+      const response = await fetch("/api/run-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ runMode })
+      });
+      if (!response.ok) {
+        throw new Error(await awaitSafeText(response));
+      }
+      const payload = (await response.json()) as { runMode: RunMode };
+      setState((current) => ({
+        ...current,
+        runMode: payload.runMode,
+        runModeSelecting: false,
+        runModeError: null,
+        bootstrap: current.bootstrap
+          ? { ...current.bootstrap, runMode: payload.runMode }
+          : current.bootstrap
+      }));
+      void loadModels();
+      connectWebSocket();
+    } catch (error) {
+      setState((current) => ({
+        ...current,
+        runModeSelecting: false,
+        runModeError: error instanceof Error ? error.message : "Could not select a run mode."
+      }));
+    }
   }
 
   async function validateWorkspace(path: string) {
@@ -502,7 +558,17 @@ export function App() {
                 if (!state.activeWorkspace) {
                   return;
                 }
-                setState((current) => ({ ...current, activeThreadId: conversation.id, messages: [], activities: [] }));
+                setState((current) => ({
+                  ...current,
+                  activeThreadId: conversation.id,
+                  activeTurnId: null,
+                  turnStatus: "idle",
+                  messages: [],
+                  activities: [],
+                  approvals: [],
+                  changedFiles: [],
+                  unifiedDiff: ""
+                }));
                 sendCommand({
                   type: "resume_thread",
                   workspacePath: state.activeWorkspace.path,
@@ -533,6 +599,11 @@ export function App() {
               error={state.modelError}
               onChange={(selectedModel) => void updateSelectedModel(selectedModel)}
             />
+            {state.runMode ? (
+              <StatusPill tone={state.runMode === "straight-through" ? "active" : "warning"}>
+                {runModeLabel(state.runMode)}
+              </StatusPill>
+            ) : null}
             <StatusPill tone={connectionTone}>UI {state.wsState}</StatusPill>
             <StatusPill tone={codexTone}>Codex {state.bootstrap?.codexConnectionState ?? "unknown"}</StatusPill>
             <StatusPill tone="neutral">{state.permissionMode}</StatusPill>
@@ -594,6 +665,7 @@ export function App() {
         {state.view === "settings" ? (
           <SettingsView
             permissionMode={state.permissionMode}
+            runMode={state.runMode}
             onPermissionMode={(permissionMode) => setState((current) => ({ ...current, permissionMode }))}
             theme={state.bootstrap?.preferences.theme ?? "system"}
             onTheme={(theme) => void updateTheme(theme)}
@@ -609,6 +681,77 @@ export function App() {
           <DiagnosticsView diagnostics={state.diagnostics} bootstrap={state.bootstrap} />
         ) : null}
       </main>
+      {state.bootstrap && !state.runMode ? (
+        <RunModeDialog
+          selecting={state.runModeSelecting}
+          error={state.runModeError}
+          onSelect={(runMode) => void selectRunMode(runMode)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function RunModeDialog(props: {
+  selecting: boolean;
+  error: string | null;
+  onSelect: (runMode: RunMode) => void;
+}) {
+  return (
+    <div className="run-mode-backdrop">
+      <section
+        className="run-mode-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="run-mode-title"
+        aria-describedby="run-mode-description"
+      >
+        <div className="run-mode-heading">
+          <Shield aria-hidden="true" />
+          <div>
+            <span>Controller launch</span>
+            <h2 id="run-mode-title">Choose how this run handles approvals</h2>
+          </div>
+        </div>
+        <p id="run-mode-description">
+          This choice is locked until the local controller restarts. Refreshing the browser keeps the selected mode.
+        </p>
+        <div className="run-mode-options">
+          <button
+            type="button"
+            className="run-mode-option"
+            disabled={props.selecting}
+            onClick={() => props.onSelect("straight-through")}
+          >
+            <Play aria-hidden="true" />
+            <span>
+              <strong>Straight-through</strong>
+              <small>
+                Automatically continues verified in-workspace work. Network, outside-workspace, command escalation, and ambiguous requests still require you.
+              </small>
+            </span>
+          </button>
+          <button
+            type="button"
+            className="run-mode-option"
+            disabled={props.selecting}
+            onClick={() => props.onSelect("approval-driven")}
+          >
+            <Shield aria-hidden="true" />
+            <span>
+              <strong>Approval driven</strong>
+              <small>Pauses for every approval request, preserving the current behavior.</small>
+            </span>
+          </button>
+        </div>
+        {props.selecting ? (
+          <div className="run-mode-progress">
+            <Loader2 aria-hidden="true" className="spin" />
+            Locking run mode…
+          </div>
+        ) : null}
+        {props.error ? <div className="run-mode-error">{props.error}</div> : null}
+      </section>
     </div>
   );
 }
@@ -931,6 +1074,7 @@ function TemplatesView(props: {
 
 function SettingsView(props: {
   permissionMode: PermissionMode;
+  runMode: RunMode | null;
   onPermissionMode: (mode: PermissionMode) => void;
   theme: "system" | "light" | "dark";
   onTheme: (theme: "system" | "light" | "dark") => void;
@@ -942,6 +1086,13 @@ function SettingsView(props: {
 }) {
   return (
     <section className="settings-grid">
+      <div className="setting-row">
+        <h2>Run mode</h2>
+        <StatusPill tone={props.runMode === "straight-through" ? "active" : "warning"}>
+          {props.runMode ? runModeLabel(props.runMode) : "Not selected"}
+        </StatusPill>
+        <p className="muted">Locked until the local controller restarts.</p>
+      </div>
       <div className="setting-row">
         <h2>Model</h2>
         <ModelPicker
@@ -1025,6 +1176,19 @@ function reduceEvent(state: AppState, event: ControllerEvent): AppState {
       ...state,
       activeThreadId: event.conversation.id,
       conversations: upsertConversation(state.conversations, event.conversation)
+    };
+  }
+  if (event.type === "conversation_loaded") {
+    return {
+      ...state,
+      activeThreadId: event.history.threadId,
+      activeTurnId: event.history.turnId ?? null,
+      turnStatus: event.history.turnStatus,
+      messages: event.history.messages,
+      activities: event.history.activities,
+      approvals: [],
+      changedFiles: [],
+      unifiedDiff: ""
     };
   }
   if (event.type === "turn_state") {
@@ -1155,4 +1319,8 @@ async function awaitSafeText(response: Response): Promise<string> {
   } catch {
     return response.statusText;
   }
+}
+
+function runModeLabel(runMode: RunMode): string {
+  return runMode === "straight-through" ? "Straight-through" : "Approval driven";
 }

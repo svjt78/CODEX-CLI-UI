@@ -1,14 +1,20 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { promisify } from "node:util";
-import { mapServerNotification, mapServerRequest } from "@codex-local/protocol-adapter";
+import { mapServerNotification, mapServerRequest, mapThreadHistory } from "@codex-local/protocol-adapter";
 import {
+  type ConversationHistory,
   encodeJsonl,
   JsonlBuffer,
   redactText,
   type ControllerEvent,
   type ModelOption,
-  type PermissionMode
+  type PermissionMode,
+  type RunMode
 } from "@codex-local/shared";
+import {
+  approvalProtocolSettings,
+  classifyStraightThroughApproval
+} from "./approvalPolicy.js";
 import { captureWorkspaceSnapshot, diffSnapshots, type WorkspaceSnapshot } from "./snapshot.js";
 import { secureId } from "../util/ids.js";
 
@@ -36,6 +42,11 @@ interface PendingApproval {
 interface ActiveTurnSnapshot {
   workspacePath: string;
   snapshot: WorkspaceSnapshot;
+}
+
+interface ThreadApprovalContext {
+  workspacePath: string;
+  permissionMode: PermissionMode;
 }
 
 interface ThreadStartResult {
@@ -79,6 +90,9 @@ export class CodexProcess {
   #pendingApprovals = new Map<string, PendingApproval>();
   #listeners = new Set<CodexEventListener>();
   #activeSnapshots = new Map<string, ActiveTurnSnapshot>();
+  #threadApprovalContexts = new Map<string, ThreadApprovalContext>();
+  #fileChangePaths = new Map<string, string[]>();
+  #runMode: RunMode | null = null;
   #state: CodexState = "unavailable";
   #codexVersion: string | null = null;
   #initializePromise: Promise<void> | null = null;
@@ -89,6 +103,17 @@ export class CodexProcess {
 
   get codexVersion() {
     return this.#codexVersion;
+  }
+
+  get runMode() {
+    return this.#runMode;
+  }
+
+  setRunMode(runMode: RunMode): void {
+    if (this.#runMode && this.#runMode !== runMode) {
+      throw new Error("Run mode is locked until the controller restarts.");
+    }
+    this.#runMode = runMode;
   }
 
   subscribe(listener: CodexEventListener): () => void {
@@ -161,18 +186,23 @@ export class CodexProcess {
     workspacePath: string,
     permissionMode: PermissionMode,
     selectedModel?: string | null | undefined
-  ): Promise<string> {
+  ): Promise<ConversationHistory> {
     await this.ensureStarted();
+    const approvalSettings = this.#approvalSettings();
     const result = await this.#request("thread/resume", {
       threadId,
       model: normalizeSelectedModel(selectedModel),
       cwd: workspacePath,
-      approvalPolicy: "on-request",
-      approvalsReviewer: "user",
+      ...approvalSettings,
       sandbox: permissionMode
     });
     const thread = asThreadStartResult(result).thread;
-    return thread.id;
+    this.#threadApprovalContexts.set(thread.id, { workspacePath, permissionMode });
+    const history = mapThreadHistory(thread);
+    if (!history) {
+      throw new Error("Codex returned an unexpected conversation history response.");
+    }
+    return history;
   }
 
   async startTurn(input: {
@@ -183,9 +213,14 @@ export class CodexProcess {
     selectedModel?: string | null | undefined;
   }): Promise<{ threadId: string; turnId: string }> {
     await this.ensureStarted();
+    const approvalSettings = this.#approvalSettings();
     const threadId =
       input.threadId ??
       (await this.#startThread(input.workspacePath, input.permissionMode, input.selectedModel));
+    this.#threadApprovalContexts.set(threadId, {
+      workspacePath: input.workspacePath,
+      permissionMode: input.permissionMode
+    });
     const before = await captureWorkspaceSnapshot(input.workspacePath);
     const result = await this.#request("turn/start", {
       threadId,
@@ -193,8 +228,7 @@ export class CodexProcess {
       input: [{ type: "text", text: input.prompt, text_elements: [] }],
       model: normalizeSelectedModel(input.selectedModel),
       cwd: input.workspacePath,
-      approvalPolicy: "on-request",
-      approvalsReviewer: "user",
+      ...approvalSettings,
       sandboxPolicy: sandboxPolicy(input.permissionMode, input.workspacePath)
     });
     const turnId = asTurnStartResult(result).turn.id;
@@ -224,24 +258,7 @@ export class CodexProcess {
     }
     this.#pendingApprovals.delete(approvalId);
 
-    if (pending.method === "item/commandExecution/requestApproval") {
-      this.#respond(pending.protocolRequestId, {
-        decision: decision === "approve" ? "accept" : decision === "cancel" ? "cancel" : "decline"
-      });
-    } else if (pending.method === "item/fileChange/requestApproval") {
-      this.#respond(pending.protocolRequestId, {
-        decision: decision === "approve" ? "accept" : decision === "cancel" ? "cancel" : "decline"
-      });
-    } else if (pending.method === "item/permissions/requestApproval") {
-      const requested = pending.rawParams.permissions;
-      this.#respond(pending.protocolRequestId, {
-        permissions: decision === "approve" && isRecord(requested) ? requested : {},
-        scope: "turn",
-        strictAutoReview: decision !== "approve"
-      });
-    } else {
-      this.#respondError(pending.protocolRequestId, -32000, "Request declined by local UI.");
-    }
+    this.#sendApprovalDecision(pending, decision);
 
     this.#emit({
       type: "approval_resolved",
@@ -332,15 +349,17 @@ export class CodexProcess {
     permissionMode: PermissionMode,
     selectedModel?: string | null | undefined
   ): Promise<string> {
+    const approvalSettings = this.#approvalSettings();
     const result = await this.#request("thread/start", {
       model: normalizeSelectedModel(selectedModel),
       cwd: workspacePath,
-      approvalPolicy: "on-request",
-      approvalsReviewer: "user",
+      ...approvalSettings,
       sandbox: permissionMode,
       threadSource: "appServer"
     });
-    return asThreadStartResult(result).thread.id;
+    const threadId = asThreadStartResult(result).thread.id;
+    this.#threadApprovalContexts.set(threadId, { workspacePath, permissionMode });
+    return threadId;
   }
 
   #request(method: string, params: unknown, timeoutMs = 120_000): Promise<unknown> {
@@ -405,10 +424,11 @@ export class CodexProcess {
       return;
     }
     if ("id" in message && typeof message.method === "string") {
-      this.#handleServerRequest(message);
+      await this.#handleServerRequest(message);
       return;
     }
     if (typeof message.method === "string") {
+      this.#trackFileChangePaths(message);
       const events = mapServerNotification(message);
       for (const event of events) {
         this.#emit(event);
@@ -434,7 +454,7 @@ export class CodexProcess {
     pending.resolve(message.result);
   }
 
-  #handleServerRequest(message: Record<string, unknown>): void {
+  async #handleServerRequest(message: Record<string, unknown>): Promise<void> {
     const method = String(message.method);
     const id = message.id;
     if (typeof id !== "string" && typeof id !== "number") {
@@ -451,14 +471,46 @@ export class CodexProcess {
       return;
     }
     const rawParams = isRecord(message.params) ? message.params : {};
-    this.#pendingApprovals.set(approval.id, {
+    const pending: PendingApproval = {
       id: approval.id,
       protocolRequestId: approval.protocolRequestId,
       method,
       rawParams,
       threadId: approval.threadId,
       turnId: approval.turnId
-    });
+    };
+
+    if (this.#runMode === "straight-through") {
+      const context = approval.threadId
+        ? this.#threadApprovalContexts.get(approval.threadId)
+        : undefined;
+      const routing = await classifyStraightThroughApproval(
+        method,
+        rawParams,
+        context?.workspacePath,
+        context?.permissionMode,
+        approval.itemId ? this.#fileChangePaths.get(approval.itemId) : undefined
+      );
+      if (routing.action === "auto-approve") {
+        this.#sendApprovalDecision(pending, "approve");
+        this.#emit({
+          type: "activity",
+          item: {
+            id: `auto-approval-${approval.id}`,
+            kind: "approval",
+            title: "Straight-through approval",
+            status: "completed",
+            detail: routing.detail,
+            completedAt: Date.now()
+          }
+        });
+        return;
+      }
+      approval.title = "Explicit approval required";
+      approval.reason = [routing.detail, approval.reason].filter(Boolean).join("\n");
+    }
+
+    this.#pendingApprovals.set(approval.id, pending);
     this.#emit({ type: "approval_requested", approval });
     this.#emit({
       type: "turn_state",
@@ -521,6 +573,77 @@ export class CodexProcess {
       pending.reject(error);
       this.#pending.delete(id);
     }
+  }
+
+  #trackFileChangePaths(message: Record<string, unknown>): void {
+    const method = typeof message.method === "string" ? message.method : "";
+    const params = isRecord(message.params) ? message.params : {};
+    const item = isRecord(params.item) ? params.item : null;
+    if (!item || item.type !== "fileChange" || typeof item.id !== "string") {
+      return;
+    }
+    if (method === "item/completed") {
+      this.#fileChangePaths.delete(item.id);
+      return;
+    }
+    if (method !== "item/started" || !Array.isArray(item.changes)) {
+      return;
+    }
+    const paths: string[] = [];
+    for (const change of item.changes) {
+      if (!isRecord(change) || typeof change.path !== "string" || !isRecord(change.kind)) {
+        return;
+      }
+      const kind = change.kind;
+      if (kind.type !== "add" && kind.type !== "delete" && kind.type !== "update") {
+        return;
+      }
+      paths.push(change.path);
+      if (kind.type === "update" && kind.move_path !== null && kind.move_path !== undefined) {
+        if (typeof kind.move_path !== "string") {
+          return;
+        }
+        paths.push(kind.move_path);
+      }
+    }
+    if (paths.length > 0) {
+      this.#fileChangePaths.set(item.id, paths);
+    }
+  }
+
+  #approvalSettings(): ReturnType<typeof approvalProtocolSettings> {
+    if (!this.#runMode) {
+      throw new Error("Choose a run mode before starting or resuming Codex work.");
+    }
+    return approvalProtocolSettings(this.#runMode);
+  }
+
+  #sendApprovalDecision(
+    pending: PendingApproval,
+    decision: "approve" | "reject" | "cancel"
+  ): void {
+    if (pending.method === "item/commandExecution/requestApproval") {
+      this.#respond(pending.protocolRequestId, {
+        decision: decision === "approve" ? "accept" : decision === "cancel" ? "cancel" : "decline"
+      });
+      return;
+    }
+    if (pending.method === "item/fileChange/requestApproval") {
+      this.#respond(pending.protocolRequestId, {
+        decision: decision === "approve" ? "accept" : decision === "cancel" ? "cancel" : "decline"
+      });
+      return;
+    }
+    if (pending.method === "item/permissions/requestApproval") {
+      const requested = pending.rawParams.permissions;
+      this.#respond(pending.protocolRequestId, {
+        permissions: decision === "approve" && isRecord(requested) ? requested : {},
+        scope: "turn",
+        strictAutoReview: decision !== "approve"
+      });
+      return;
+    }
+    this.#respondError(pending.protocolRequestId, -32000, "Request declined by local UI.");
   }
 }
 

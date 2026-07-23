@@ -1,5 +1,7 @@
 export type PermissionMode = "read-only" | "workspace-write";
 
+export type RunMode = "approval-driven" | "straight-through";
+
 export type CodexConnectionState =
   | "starting"
   | "initializing"
@@ -42,6 +44,14 @@ export interface ConversationMessage {
   text: string;
   createdAt: number;
   streaming?: boolean | undefined;
+}
+
+export interface ConversationHistory {
+  threadId: string;
+  turnId?: string | undefined;
+  turnStatus: TurnStatus;
+  messages: ConversationMessage[];
+  activities: ActivityItem[];
 }
 
 export type ActivityKind =
@@ -143,6 +153,7 @@ export interface BootstrapPayload {
   controllerHost: string;
   codexVersion: string | null;
   codexConnectionState: CodexConnectionState;
+  runMode: RunMode | null;
   recentWorkspaces: WorkspaceInfo[];
   preferences: AppPreferences;
   templates: PromptTemplate[];
@@ -152,6 +163,7 @@ export interface BootstrapPayload {
 export type ControllerEvent =
   | { type: "connection"; state: CodexConnectionState; detail?: string | undefined }
   | { type: "thread_started"; conversation: ConversationSummary }
+  | { type: "conversation_loaded"; history: ConversationHistory }
   | {
       type: "turn_state";
       threadId?: string | undefined;

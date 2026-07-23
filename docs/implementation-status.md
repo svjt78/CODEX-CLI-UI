@@ -1,5 +1,39 @@
 # Implementation Status
 
+## 2026-07-22 Launch Run Modes
+
+### Completed
+
+- Added a mandatory browser run-mode prompt once per controller launch.
+- Added Approval driven and Straight-through modes.
+- Kept the choice in controller memory so refreshes retain it and controller restarts prompt again.
+- Locked the choice until restart and rejected WebSocket upgrades before selection.
+- Added a visible run-mode status and locked-mode explanation in Settings.
+- Preserved `workspace-write` / `read-only`; `danger-full-access` remains unavailable.
+- Implemented fail-closed Straight-through routing:
+  - verified in-workspace filesystem grants can continue automatically
+  - network access always requires explicit approval
+  - command escalations always require explicit approval
+  - outside-workspace, protected metadata, read-only expansion, symlink, glob/special, malformed, unsupported, and ambiguous requests require explicit approval
+- Recorded automatic approvals in the Activity view.
+- Added launch-state, classifier, symlink-escape, network, outside-path, and browser-flow tests.
+
+### Design Constraint
+
+Codex automatic review is global for eligible approval requests and can review sandbox, network, and outside-workspace escalations. Because this app requires network and outside-workspace access to always remain express user decisions, Straight-through keeps `approvalsReviewer: "user"` and performs only deterministic controller-side auto-resolution.
+
+### Verification
+
+```bash
+npm run typecheck
+npm run lint
+npm test
+npm run build
+CODEX_LOCAL_WORKSPACE_E2E_PORT=5187 npm run test:e2e
+```
+
+All passed: 12 test files / 33 unit, integration, and security tests; production build; and 7 Chrome E2E tests. The E2E port override was used to avoid disturbing an existing controller on the default port.
+
 ## 2026-07-17 Stage A - Repository and Environment Assessment
 
 ### Environment Summary

@@ -15,13 +15,14 @@ Codex Local Workspace is an npm-workspaces monorepo with a React PWA frontend an
 
 1. Browser loads the PWA from the controller.
 2. Controller sets an HttpOnly per-launch session cookie.
-3. Browser opens `/ws`; the controller validates cookie and WebSocket origin.
-4. Controller starts `codex app-server --stdio` with `spawn()` and `shell: false` on first Codex action.
-5. Controller sends `initialize`, then `initialized`.
-6. Browser commands become app-server requests such as `thread/start`, `thread/resume`, `turn/start`, `turn/steer`, and `turn/interrupt`.
-7. app-server notifications are converted to UI events by `packages/protocol-adapter`.
-8. Server-initiated approval requests are held by the controller until the UI sends an explicit decision.
-9. File changes come from app-server diff events and from controller workspace snapshots.
+3. Browser requires an Approval driven or Straight-through choice. The controller stores it only for the current process and rejects attempts to change it.
+4. Browser opens `/ws`; the controller validates the cookie, WebSocket origin, and presence of a launch run mode.
+5. Controller starts `codex app-server --stdio` with `spawn()` and `shell: false` on first Codex action.
+6. Controller sends `initialize`, then `initialized`.
+7. Browser commands become app-server requests such as `thread/start`, `thread/resume`, `turn/start`, `turn/steer`, and `turn/interrupt`.
+8. app-server notifications are converted to UI events by `packages/protocol-adapter`.
+9. In Approval driven mode, server-initiated approvals are held until the UI sends a decision. In Straight-through mode, the controller auto-approves only structured requests whose paths canonicalize inside the active workspace; all other requests use the same explicit approval flow.
+10. File changes come from app-server diff events and from controller workspace snapshots.
 
 ## Storage
 
@@ -35,3 +36,4 @@ Set `CODEX_LOCAL_WORKSPACE_DATA_DIR` to override this for tests. The store conta
 
 The browser never talks directly to `codex app-server`. The controller is the only process that can spawn Codex, open Finder, open files, or launch VS Code.
 
+Codex's global automatic reviewer is not used for Straight-through mode because it can review network and outside-workspace escalations. Keeping the app-server reviewer set to `user` lets the controller preserve those mandatory human-approval exceptions deterministically.

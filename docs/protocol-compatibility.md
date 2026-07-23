@@ -35,6 +35,10 @@ The real spike completed successfully on July 17, 2026 with a disposable read-on
 
 The React app depends on stable UI events from `packages/shared`, not generated Codex protocol types. Protocol changes should be handled in `packages/protocol-adapter` and covered with mapper tests.
 
+## Approval Routing
+
+Both UI run modes send `approvalPolicy: "on-request"` and `approvalsReviewer: "user"` on thread start, thread resume, and turn start. Straight-through behavior is implemented in the controller so network and outside-workspace requests can remain mandatory human decisions. Generated approval request payloads are treated as untrusted input and fail closed when their scope is missing or cannot be canonicalized.
+
 ## Upgrade Steps
 
 1. Run `codex --version`.
@@ -43,4 +47,3 @@ The React app depends on stable UI events from `packages/shared`, not generated 
 4. Run `npm run typecheck`.
 5. Run `npm test`.
 6. Run a real app-server spike before shipping.
-

@@ -16,6 +16,7 @@ import type {
 import { redactRecord } from "@codex-local/shared";
 import { CodexProcess } from "./services/codexProcess.js";
 import { StateStore } from "./services/stateStore.js";
+import { LaunchRunMode, RunModeLockedError } from "./services/runMode.js";
 import {
   openDefault,
   openInVSCode,
@@ -41,6 +42,9 @@ const preferencesSchema = z.object({
   developerMode: z.boolean().optional(),
   selectedModel: z.string().nullable().optional()
 });
+const runModeSchema = z.object({
+  runMode: z.enum(["approval-driven", "straight-through"])
+});
 
 export interface ControllerServerOptions {
   port: number;
@@ -55,6 +59,7 @@ export async function createControllerServer(options: ControllerServerOptions) {
   const stateStore = new StateStore();
   const codex = new CodexProcess();
   const clients = new Set<WebSocket>();
+  const launchRunMode = new LaunchRunMode();
 
   codex.subscribe((event) => {
     void persistDiagnostic(stateStore, event);
@@ -107,6 +112,7 @@ export async function createControllerServer(options: ControllerServerOptions) {
         controllerHost: `${options.host}:${options.port}`,
         codexVersion: codex.codexVersion,
         codexConnectionState: codex.state,
+        runMode: launchRunMode.value,
         recentWorkspaces: state.recentWorkspaces,
         preferences: state.preferences,
         templates: state.templates,
@@ -119,6 +125,21 @@ export async function createControllerServer(options: ControllerServerOptions) {
   });
 
   app.use("/api", requireSession(sessionSecret));
+
+  app.post("/api/run-mode", (req, res, next) => {
+    try {
+      const requested = runModeSchema.parse(req.body).runMode;
+      const selected = launchRunMode.select(requested);
+      codex.setRunMode(selected);
+      res.json({ runMode: selected });
+    } catch (error) {
+      if (error instanceof RunModeLockedError) {
+        res.status(409).json({ error: error.message });
+        return;
+      }
+      next(error);
+    }
+  });
 
   app.post("/api/workspaces/validate", async (req, res, next) => {
     try {
@@ -273,7 +294,11 @@ export async function createControllerServer(options: ControllerServerOptions) {
       socket.destroy();
       return;
     }
-    if (!isAllowedWsOrigin(request, options.port) || !hasValidSession(request, sessionSecret)) {
+    if (
+      !launchRunMode.value ||
+      !isAllowedWsOrigin(request, options.port) ||
+      !hasValidSession(request, sessionSecret)
+    ) {
       socket.destroy();
       return;
     }
@@ -343,12 +368,15 @@ async function handleClientMessage(codex: CodexProcess, ws: WebSocket, raw: stri
     }
     if (command.type === "resume_thread") {
       const workspace = await validateWorkspace(command.workspacePath);
-      await codex.resumeThread(command.threadId, workspace.path, command.permissionMode, command.selectedModel);
+      const history = await codex.resumeThread(
+        command.threadId,
+        workspace.path,
+        command.permissionMode,
+        command.selectedModel
+      );
       send(ws, {
-        type: "turn_state",
-        threadId: command.threadId,
-        status: "idle",
-        detail: "Conversation resumed."
+        type: "conversation_loaded",
+        history
       });
       return;
     }

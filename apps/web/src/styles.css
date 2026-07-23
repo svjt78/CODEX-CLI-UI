@@ -731,6 +731,108 @@ button.danger {
   border-color: var(--danger);
 }
 
+.run-mode-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--code) 78%, transparent);
+  backdrop-filter: blur(5px);
+}
+
+.run-mode-dialog {
+  width: min(680px, 100%);
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 24px 80px rgb(0 0 0 / 35%);
+}
+
+.run-mode-heading {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.run-mode-heading > svg {
+  width: 24px;
+  height: 24px;
+  margin-top: 2px;
+  color: var(--accent);
+}
+
+.run-mode-heading span {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.run-mode-heading h2 {
+  margin: 0;
+  font-size: 22px;
+}
+
+.run-mode-dialog > p {
+  margin: 14px 0 18px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.run-mode-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.run-mode-option {
+  display: flex;
+  min-height: 150px;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 18px;
+  text-align: left;
+}
+
+.run-mode-option:hover:not(:disabled) {
+  background: var(--panel-strong);
+}
+
+.run-mode-option span,
+.run-mode-option strong,
+.run-mode-option small {
+  display: block;
+}
+
+.run-mode-option strong {
+  margin-bottom: 8px;
+  font-size: 16px;
+}
+
+.run-mode-option small {
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.run-mode-progress,
+.run-mode-error {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 14px;
+  font-size: 13px;
+}
+
+.run-mode-error {
+  color: var(--danger);
+}
+
 .spin {
   animation: spin 1s linear infinite;
 }
@@ -745,5 +847,13 @@ button.danger {
   .app-shell {
     grid-template-columns: 260px minmax(0, 1fr);
     min-width: 720px;
+  }
+
+  .run-mode-options {
+    grid-template-columns: 1fr;
+  }
+
+  .run-mode-option {
+    min-height: 0;
   }
 }

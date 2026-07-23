@@ -1,5 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const port = Number(process.env.CODEX_LOCAL_WORKSPACE_E2E_PORT ?? "5174");
+const baseURL = `http://127.0.0.1:${port}`;
+
 export default defineConfig({
   testDir: "tests/e2e",
   timeout: 30_000,
@@ -7,14 +10,14 @@ export default defineConfig({
     timeout: 5_000
   },
   use: {
-    baseURL: "http://127.0.0.1:5174",
+    baseURL,
     trace: "retain-on-failure"
   },
   webServer: {
     command:
-      "CODEX_LOCAL_WORKSPACE_DATA_DIR=/tmp/codex-local-workspace-e2e npm run start -w apps/controller",
-    url: "http://127.0.0.1:5174/api/health",
-    reuseExistingServer: !process.env.CI,
+      `CODEX_LOCAL_WORKSPACE_PORT=${port} CODEX_LOCAL_WORKSPACE_DATA_DIR=/tmp/codex-local-workspace-e2e npm run start -w apps/controller`,
+    url: `${baseURL}/api/health`,
+    reuseExistingServer: !process.env.CI && !process.env.CODEX_LOCAL_WORKSPACE_E2E_PORT,
     timeout: 20_000
   },
   projects: [

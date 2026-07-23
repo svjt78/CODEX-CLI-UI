@@ -3,9 +3,11 @@ import type {
   ApprovalRequestView,
   ChangedFile,
   ChangedFileStatus,
+  ConversationHistory,
   ConversationMessage,
   ConversationSummary,
   ControllerEvent,
+  TurnStatus,
   TurnDiff
 } from "@codex-local/shared";
 import { arrayField, isRecord, numberField, recordField, stringField } from "./guards.js";
@@ -145,6 +147,57 @@ export function mapServerRequest(message: unknown): ApprovalRequestView | null {
   };
 }
 
+export function mapThreadHistory(threadValue: unknown): ConversationHistory | null {
+  if (!isRecord(threadValue)) {
+    return null;
+  }
+  const threadId = stringField(threadValue, "id");
+  if (!threadId) {
+    return null;
+  }
+
+  const turns = arrayField(threadValue, "turns")
+    .map((turn, index) => (isRecord(turn) ? { turn, index } : null))
+    .filter((entry): entry is { turn: Record<string, unknown>; index: number } => entry !== null)
+    .sort((left, right) => turnSortKey(left.turn, left.index) - turnSortKey(right.turn, right.index));
+
+  const messages: ConversationMessage[] = [];
+  const activities: ActivityItem[] = [];
+  let lastTurnId: string | undefined;
+  let lastTurnStatus: TurnStatus = "idle";
+
+  for (const { turn } of turns) {
+    lastTurnId = stringField(turn, "id") ?? lastTurnId;
+    lastTurnStatus = toTurnStatus(stringField(turn, "status"));
+    const startedAtMs = secondsToMs(numberField(turn, "startedAt"));
+    const completedAtMs = secondsToMs(numberField(turn, "completedAt"));
+    const createdAt = startedAtMs ?? completedAtMs ?? Date.now();
+
+    for (const item of arrayField(turn, "items")) {
+      if (!isRecord(item)) {
+        continue;
+      }
+      const message = mapHistoryMessage(item, createdAt);
+      if (message) {
+        messages.push(message);
+        continue;
+      }
+      const activity = mapHistoryActivity(item, startedAtMs, completedAtMs);
+      if (activity) {
+        activities.push(activity);
+      }
+    }
+  }
+
+  return {
+    threadId,
+    turnId: lastTurnId,
+    turnStatus: turns.length > 0 ? lastTurnStatus : "idle",
+    messages,
+    activities
+  };
+}
+
 function mapThreadStarted(params: Record<string, unknown>): ControllerEvent[] {
   const thread = recordField(params, "thread");
   if (!thread) {
@@ -240,6 +293,96 @@ function mapUserMessage(item: Record<string, unknown>): ControllerEvent {
     createdAt: Date.now()
   };
   return { type: "message", message };
+}
+
+function mapHistoryMessage(item: Record<string, unknown>, createdAt: number): ConversationMessage | null {
+  const itemType = stringField(item, "type");
+  if (itemType === "userMessage") {
+    return {
+      id: stringField(item, "id") ?? cryptoSafeId("user"),
+      role: "user",
+      text: extractUserText(arrayField(item, "content")),
+      createdAt
+    };
+  }
+  if (itemType === "agentMessage") {
+    return {
+      id: stringField(item, "id") ?? cryptoSafeId("assistant"),
+      role: "assistant",
+      text: stringField(item, "text") ?? "",
+      createdAt
+    };
+  }
+  return null;
+}
+
+function mapHistoryActivity(
+  item: Record<string, unknown>,
+  startedAtMs: number | undefined,
+  completedAtMs: number | undefined
+): ActivityItem | null {
+  const itemType = stringField(item, "type");
+  const completed = completedAtMs !== undefined || stringField(item, "status") !== "inProgress";
+  if (itemType === "commandExecution") {
+    return {
+      id: stringField(item, "id") ?? cryptoSafeId("command"),
+      kind: "command",
+      title: stringField(item, "command") ?? "Command",
+      status: toActivityStatus(stringField(item, "status"), completed),
+      cwd: stringField(item, "cwd"),
+      output: stringField(item, "aggregatedOutput"),
+      startedAt: startedAtMs,
+      completedAt: completedAtMs,
+      durationMs: numberField(item, "durationMs")
+    };
+  }
+  if (itemType === "fileChange") {
+    const changes = arrayField(item, "changes");
+    return {
+      id: stringField(item, "id") ?? cryptoSafeId("file"),
+      kind: "file",
+      title: `${changes.length} file change${changes.length === 1 ? "" : "s"}`,
+      status: toActivityStatus(stringField(item, "status"), completed),
+      detail: changes.map((change) => (isRecord(change) ? stringField(change, "path") : undefined)).filter(Boolean).join("\n"),
+      startedAt: startedAtMs,
+      completedAt: completedAtMs
+    };
+  }
+  if (itemType === "mcpToolCall" || itemType === "dynamicToolCall") {
+    return {
+      id: stringField(item, "id") ?? cryptoSafeId("tool"),
+      kind: "tool",
+      title: stringField(item, "tool") ?? stringField(item, "server") ?? "Tool call",
+      status: toActivityStatus(stringField(item, "status"), completed),
+      detail: stringifyCompact(item.arguments),
+      startedAt: startedAtMs,
+      completedAt: completedAtMs,
+      durationMs: numberField(item, "durationMs")
+    };
+  }
+  if (itemType === "plan") {
+    return {
+      id: stringField(item, "id") ?? cryptoSafeId("status"),
+      kind: "status",
+      title: "Plan updated",
+      status: completed ? "completed" : "running",
+      detail: stringField(item, "text"),
+      startedAt: startedAtMs,
+      completedAt: completedAtMs
+    };
+  }
+  if (itemType === "reasoning") {
+    return {
+      id: stringField(item, "id") ?? cryptoSafeId("status"),
+      kind: "status",
+      title: "Reasoning",
+      status: completed ? "completed" : "running",
+      detail: arrayField(item, "summary").filter((part): part is string => typeof part === "string").join("\n"),
+      startedAt: startedAtMs,
+      completedAt: completedAtMs
+    };
+  }
+  return null;
 }
 
 function mapAgentMessage(item: Record<string, unknown>): ControllerEvent {
@@ -430,10 +573,23 @@ function extractUserText(content: unknown[]): string {
       if (stringField(item, "type") === "localImage") {
         return `[Image: ${stringField(item, "path") ?? "local image"}]`;
       }
+      if (stringField(item, "type") === "image") {
+        return "[Image]";
+      }
       return "";
     })
     .filter(Boolean)
     .join("\n");
+}
+
+function toTurnStatus(status: string | undefined): TurnStatus {
+  if (status === "inProgress") {
+    return "running";
+  }
+  if (status === "failed" || status === "interrupted" || status === "completed") {
+    return status;
+  }
+  return "idle";
 }
 
 function toActivityStatus(status: string | undefined, completed: boolean): ActivityItem["status"] {
@@ -464,6 +620,14 @@ function stringifyCompact(value: unknown): string | undefined {
   } catch {
     return String(value);
   }
+}
+
+function turnSortKey(turn: Record<string, unknown>, index: number): number {
+  return secondsToMs(numberField(turn, "startedAt") ?? numberField(turn, "completedAt")) ?? index;
+}
+
+function secondsToMs(value: number | undefined): number | undefined {
+  return value === undefined ? undefined : value * 1000;
 }
 
 function cryptoSafeId(prefix: string): string {

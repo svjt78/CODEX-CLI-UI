@@ -51,6 +51,13 @@ Then open Chrome and go to:
 http://127.0.0.1:5174
 ```
 
+On each controller launch, the browser requires one run-mode choice:
+
+- **Straight-through** automatically resolves only permission requests whose complete scope is verified inside the selected workspace and current permission mode. Network access, command escalations, outside-workspace paths, protected `.git`/`.codex` paths, symlink escapes, globs/special paths, and ambiguous requests still require explicit approval.
+- **Approval driven** pauses for every Codex approval request, preserving the original behavior.
+
+The choice is kept only in controller memory. Browser refreshes retain it, but stopping and restarting `npm run start` prompts again. It cannot be changed while that controller process is running.
+
 Keep the Terminal window open while using the app. Closing that Terminal process stops the local controller.
 
 If the UI opens but reports `Codex unavailable`, authenticate Codex and restart the app:
@@ -108,11 +115,13 @@ npm run test:e2e
 
 - Controller binds only to `127.0.0.1`.
 - Browser sessions require an HttpOnly per-launch cookie.
+- A launch-scoped run mode must be selected before the browser can open the controller WebSocket.
 - WebSocket upgrades validate origin and session state.
 - The browser never connects directly to `codex app-server`.
 - Codex is spawned with an argument array and `shell: false`.
 - File paths are canonicalized and checked against the selected workspace.
 - `danger-full-access` is not exposed.
+- Straight-through mode never auto-approves network access, command escalations, outside-workspace or protected metadata access, permission-mode expansion, or requests whose scope cannot be canonicalized and verified.
 - Codex credentials are not stored by this app or sent to the browser.
 
 ## Troubleshooting
