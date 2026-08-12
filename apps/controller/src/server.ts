@@ -22,7 +22,8 @@ import {
   openInVSCode,
   pickFolderNative,
   revealInFinder,
-  validateWorkspace
+  validateWorkspace,
+  validateWorkspaceSet
 } from "./services/workspace.js";
 import { clientErrorMessage, isLoopbackHost } from "./util/http.js";
 import { createSessionSecret, secureId } from "./util/ids.js";
@@ -33,7 +34,12 @@ const cookieName = "clw_session";
 const workspacePathSchema = z.object({ path: z.string().min(1) });
 const fileActionSchema = z.object({
   workspacePath: z.string().min(1),
+  threadId: z.string().min(1),
   path: z.string().optional()
+});
+const workspaceSetSchema = z.object({
+  primaryWorkspacePath: z.string().min(1),
+  linkedWorkspacePaths: z.array(z.string().min(1)).max(9)
 });
 const preferencesSchema = z.object({
   theme: z.enum(["system", "light", "dark"]).optional(),
@@ -43,7 +49,7 @@ const preferencesSchema = z.object({
   selectedModel: z.string().nullable().optional()
 });
 const runModeSchema = z.object({
-  runMode: z.enum(["approval-driven", "straight-through"])
+  runMode: z.enum(["approval-driven", "straight-through", "super-straight-through"])
 });
 
 export interface ControllerServerOptions {
@@ -186,6 +192,22 @@ export async function createControllerServer(options: ControllerServerOptions) {
     }
   });
 
+  app.post("/api/workspace-sets/validate", async (req, res, next) => {
+    try {
+      const input = workspaceSetSchema.parse(req.body);
+      const workspaceSet = await validateWorkspaceSet(
+        input.primaryWorkspacePath,
+        input.linkedWorkspacePaths
+      );
+      for (const workspace of [workspaceSet.primary, ...workspaceSet.linked]) {
+        await stateStore.addRecentWorkspace(workspace);
+      }
+      res.json({ workspaceSet });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.get("/api/models", async (_req, res, next) => {
     try {
       res.json({ models: await codex.listModels() });
@@ -208,6 +230,56 @@ export async function createControllerServer(options: ControllerServerOptions) {
         archived: false
       }));
       res.json({ conversations });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/conversations/:threadId/workspaces", async (req, res, next) => {
+    try {
+      const threadId = String(req.params.threadId);
+      const primaryWorkspacePath = String(req.query.primaryWorkspacePath ?? "");
+      const primary = await validateWorkspace(primaryWorkspacePath);
+      await codex.readThread(threadId, primary.path);
+      const storedWorkspaceSet = await stateStore.getThreadWorkspaceSet(threadId);
+      const workspaceSet = storedWorkspaceSet ?? { primary, linked: [] };
+      if (workspaceSet.primary.path !== primary.path) {
+        res.status(409).json({ error: "The conversation belongs to a different primary workspace." });
+        return;
+      }
+      if (!storedWorkspaceSet) {
+        await stateStore.setThreadWorkspaceSet(threadId, workspaceSet);
+      }
+      res.json({ workspaceSet });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.put("/api/conversations/:threadId/workspaces", async (req, res, next) => {
+    try {
+      const threadId = String(req.params.threadId);
+      if (codex.hasActiveTurn(threadId)) {
+        res.status(409).json({ error: "Wait for the active turn to finish before changing workspaces." });
+        return;
+      }
+      const input = workspaceSetSchema.parse(req.body);
+      const workspaceSet = await validateWorkspaceSet(
+        input.primaryWorkspacePath,
+        input.linkedWorkspacePaths
+      );
+      const current = await stateStore.getThreadWorkspaceSet(threadId);
+      if (current && current.primary.path !== workspaceSet.primary.path) {
+        res.status(409).json({ error: "The primary workspace cannot change after a conversation is created." });
+        return;
+      }
+      const history = await codex.readThread(threadId, workspaceSet.primary.path);
+      if (history.turnStatus === "running" || history.turnStatus === "waiting-for-approval") {
+        res.status(409).json({ error: "Wait for the active turn to finish before changing workspaces." });
+        return;
+      }
+      await stateStore.setThreadWorkspaceSet(threadId, workspaceSet);
+      res.json({ workspaceSet });
     } catch (error) {
       next(error);
     }
@@ -241,7 +313,8 @@ export async function createControllerServer(options: ControllerServerOptions) {
 
   app.post("/api/files/open", async (req, res, next) => {
     try {
-      const { workspacePath, path } = fileActionSchema.required({ path: true }).parse(req.body);
+      const { workspacePath, threadId, path } = fileActionSchema.required({ path: true }).parse(req.body);
+      await assertThreadWorkspaceAccess(stateStore, threadId, workspacePath);
       await openDefault(workspacePath, path);
       res.json({ ok: true });
     } catch (error) {
@@ -251,7 +324,8 @@ export async function createControllerServer(options: ControllerServerOptions) {
 
   app.post("/api/files/reveal", async (req, res, next) => {
     try {
-      const { workspacePath, path } = fileActionSchema.required({ path: true }).parse(req.body);
+      const { workspacePath, threadId, path } = fileActionSchema.required({ path: true }).parse(req.body);
+      await assertThreadWorkspaceAccess(stateStore, threadId, workspacePath);
       await revealInFinder(workspacePath, path);
       res.json({ ok: true });
     } catch (error) {
@@ -261,7 +335,8 @@ export async function createControllerServer(options: ControllerServerOptions) {
 
   app.post("/api/files/open-code", async (req, res, next) => {
     try {
-      const { workspacePath, path } = fileActionSchema.parse(req.body);
+      const { workspacePath, threadId, path } = fileActionSchema.parse(req.body);
+      await assertThreadWorkspaceAccess(stateStore, threadId, workspacePath);
       await openInVSCode(workspacePath, path);
       res.json({ ok: true });
     } catch (error) {
@@ -311,7 +386,7 @@ export async function createControllerServer(options: ControllerServerOptions) {
     clients.add(ws);
     send(ws, { type: "connection", state: codex.state });
     ws.on("message", (data) => {
-      void handleClientMessage(codex, ws, data.toString("utf8"));
+      void handleClientMessage(codex, stateStore, ws, data.toString("utf8"));
     });
     ws.on("close", () => {
       clients.delete(ws);
@@ -335,7 +410,12 @@ export async function createControllerServer(options: ControllerServerOptions) {
   };
 }
 
-async function handleClientMessage(codex: CodexProcess, ws: WebSocket, raw: string): Promise<void> {
+async function handleClientMessage(
+  codex: CodexProcess,
+  stateStore: StateStore,
+  ws: WebSocket,
+  raw: string
+): Promise<void> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
@@ -350,14 +430,21 @@ async function handleClientMessage(codex: CodexProcess, ws: WebSocket, raw: stri
   }
   try {
     if (command.type === "start_turn") {
-      const workspace = await validateWorkspace(command.workspacePath);
+      if (command.threadId && codex.hasActiveTurn(command.threadId)) {
+        throw new Error("Wait for the active turn to finish before starting another turn.");
+      }
+      const workspaceSet = await validateWorkspaceSet(
+        command.primaryWorkspacePath,
+        command.linkedWorkspacePaths
+      );
       const result = await codex.startTurn({
-        workspacePath: workspace.path,
+        workspaceSet,
         threadId: command.threadId,
         prompt: command.prompt,
         permissionMode: command.permissionMode,
         selectedModel: command.selectedModel
       });
+      await stateStore.setThreadWorkspaceSet(result.threadId, workspaceSet);
       send(ws, {
         type: "turn_state",
         threadId: result.threadId,
@@ -367,17 +454,48 @@ async function handleClientMessage(codex: CodexProcess, ws: WebSocket, raw: stri
       return;
     }
     if (command.type === "resume_thread") {
-      const workspace = await validateWorkspace(command.workspacePath);
+      const workspaceSet = await validateWorkspaceSet(
+        command.primaryWorkspacePath,
+        command.linkedWorkspacePaths
+      );
       const history = await codex.resumeThread(
         command.threadId,
-        workspace.path,
+        workspaceSet,
         command.permissionMode,
         command.selectedModel
       );
       send(ws, {
         type: "conversation_loaded",
-        history
+        history: { ...history, workspaceSet }
       });
+      await stateStore.setThreadWorkspaceSet(command.threadId, workspaceSet);
+      return;
+    }
+    if (command.type === "read_thread") {
+      try {
+        const primary = await validateWorkspace(command.primaryWorkspacePath);
+        const history = await codex.readThread(command.threadId, primary.path);
+        const storedWorkspaceSet = await stateStore.getThreadWorkspaceSet(command.threadId);
+        const workspaceSet = storedWorkspaceSet ?? { primary, linked: [] };
+        if (workspaceSet.primary.path !== primary.path) {
+          throw new Error("This conversation belongs to a different primary workspace.");
+        }
+        if (!storedWorkspaceSet) {
+          await stateStore.setThreadWorkspaceSet(command.threadId, workspaceSet);
+        }
+        send(ws, {
+          type: "history_loaded",
+          requestId: command.requestId,
+          history: { ...history, workspaceSet }
+        });
+      } catch (error) {
+        send(ws, {
+          type: "history_load_failed",
+          requestId: command.requestId,
+          threadId: command.threadId,
+          message: clientErrorMessage(error)
+        });
+      }
       return;
     }
     if (command.type === "steer_turn") {
@@ -398,7 +516,16 @@ async function handleClientMessage(codex: CodexProcess, ws: WebSocket, raw: stri
       await codex.respondToApproval(command.approvalId, command.decision);
     }
   } catch (error) {
-    send(ws, diagnosticEvent("Controller command failed", clientErrorMessage(error)));
+    const message = clientErrorMessage(error);
+    if (command.type === "start_turn") {
+      send(ws, {
+        type: "turn_state",
+        threadId: command.threadId,
+        status: "failed",
+        detail: message
+      });
+    }
+    send(ws, diagnosticEvent("Controller command failed", message));
   }
 }
 
@@ -406,7 +533,8 @@ function parseClientCommand(value: unknown): ClientCommand | null {
   const schema = z.discriminatedUnion("type", [
     z.object({
       type: z.literal("start_turn"),
-      workspacePath: z.string().min(1),
+      primaryWorkspacePath: z.string().min(1),
+      linkedWorkspacePaths: z.array(z.string().min(1)).max(9),
       threadId: z.string().optional(),
       prompt: z.string().min(1),
       permissionMode: z.enum(["read-only", "workspace-write"]),
@@ -414,10 +542,17 @@ function parseClientCommand(value: unknown): ClientCommand | null {
     }),
     z.object({
       type: z.literal("resume_thread"),
-      workspacePath: z.string().min(1),
+      primaryWorkspacePath: z.string().min(1),
+      linkedWorkspacePaths: z.array(z.string().min(1)).max(9),
       threadId: z.string().min(1),
       permissionMode: z.enum(["read-only", "workspace-write"]),
       selectedModel: z.string().nullable().optional()
+    }),
+    z.object({
+      type: z.literal("read_thread"),
+      requestId: z.string().min(1),
+      primaryWorkspacePath: z.string().min(1),
+      threadId: z.string().min(1)
     }),
     z.object({
       type: z.literal("steer_turn"),
@@ -510,6 +645,21 @@ function diagnosticEvent(message: string, detail: string): ControllerEvent {
 async function persistDiagnostic(stateStore: StateStore, event: ControllerEvent): Promise<void> {
   if (event.type === "diagnostic") {
     await stateStore.addDiagnostic(event.entry);
+  }
+}
+
+async function assertThreadWorkspaceAccess(
+  stateStore: StateStore,
+  threadId: string,
+  workspacePath: string
+): Promise<void> {
+  const workspace = await validateWorkspace(workspacePath);
+  const workspaceSet = await stateStore.getThreadWorkspaceSet(threadId);
+  const selectedPaths = workspaceSet
+    ? [workspaceSet.primary.path, ...workspaceSet.linked.map((linked) => linked.path)]
+    : [];
+  if (!selectedPaths.includes(workspace.path)) {
+    throw new Error("The selected path does not belong to this conversation's workspace set.");
   }
 }
 

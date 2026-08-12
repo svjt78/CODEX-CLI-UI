@@ -1,21 +1,27 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { isAbsolute, relative } from "node:path";
 import { promisify } from "node:util";
 import { mapServerNotification, mapServerRequest, mapThreadHistory } from "@codex-local/protocol-adapter";
 import {
   type ConversationHistory,
+  type ChangedFile,
   encodeJsonl,
   JsonlBuffer,
   redactText,
   type ControllerEvent,
   type ModelOption,
   type PermissionMode,
-  type RunMode
+  type RunMode,
+  type WorkspaceSet
 } from "@codex-local/shared";
 import {
   approvalProtocolSettings,
-  classifyStraightThroughApproval
+  classifyStraightThroughApproval,
+  effectivePermissionMode,
+  isLocalExecutionApprovalMethod
 } from "./approvalPolicy.js";
 import { captureWorkspaceSnapshot, diffSnapshots, type WorkspaceSnapshot } from "./snapshot.js";
+import { canonicalDirectory } from "./workspace.js";
 import { secureId } from "../util/ids.js";
 
 const execFileAsync = promisify(execFile);
@@ -40,12 +46,12 @@ interface PendingApproval {
 }
 
 interface ActiveTurnSnapshot {
-  workspacePath: string;
-  snapshot: WorkspaceSnapshot;
+  workspaceSet: WorkspaceSet;
+  snapshots: WorkspaceSnapshot[];
 }
 
 interface ThreadApprovalContext {
-  workspacePath: string;
+  workspacePaths: string[];
   permissionMode: PermissionMode;
 }
 
@@ -83,6 +89,7 @@ interface ModelListResult {
 export type CodexEventListener = (event: ControllerEvent) => void;
 
 export class CodexProcess {
+  readonly #command: string;
   #child: ChildProcessWithoutNullStreams | null = null;
   #jsonl = new JsonlBuffer();
   #nextRequestId = 1;
@@ -90,12 +97,18 @@ export class CodexProcess {
   #pendingApprovals = new Map<string, PendingApproval>();
   #listeners = new Set<CodexEventListener>();
   #activeSnapshots = new Map<string, ActiveTurnSnapshot>();
+  #activeTurnThreads = new Map<string, string>();
   #threadApprovalContexts = new Map<string, ThreadApprovalContext>();
   #fileChangePaths = new Map<string, string[]>();
+  #loadedThreadIds = new Set<string>();
   #runMode: RunMode | null = null;
   #state: CodexState = "unavailable";
   #codexVersion: string | null = null;
   #initializePromise: Promise<void> | null = null;
+
+  constructor(command = "codex") {
+    this.#command = command;
+  }
 
   get state() {
     return this.#state;
@@ -123,7 +136,7 @@ export class CodexProcess {
 
   async detectVersion(): Promise<string | null> {
     try {
-      const { stdout } = await execFileAsync("codex", ["--version"], {
+      const { stdout } = await execFileAsync(this.#command, ["--version"], {
         shell: false,
         timeout: 10_000,
         maxBuffer: 1024 * 1024
@@ -183,21 +196,40 @@ export class CodexProcess {
 
   async resumeThread(
     threadId: string,
-    workspacePath: string,
+    workspaceSet: WorkspaceSet,
     permissionMode: PermissionMode,
     selectedModel?: string | null | undefined
   ): Promise<ConversationHistory> {
     await this.ensureStarted();
-    const approvalSettings = this.#approvalSettings();
-    const result = await this.#request("thread/resume", {
+    const effectiveMode = this.#effectivePermissionMode(permissionMode);
+    const thread = await this.#resumeThread(threadId, workspaceSet, effectiveMode, selectedModel);
+    const history = mapThreadHistory(thread);
+    if (!history) {
+      throw new Error("Codex returned an unexpected conversation history response.");
+    }
+    return history;
+  }
+
+  async readThread(threadId: string, workspacePath: string): Promise<ConversationHistory> {
+    await this.ensureStarted();
+    const result = await this.#request("thread/read", {
       threadId,
-      model: normalizeSelectedModel(selectedModel),
-      cwd: workspacePath,
-      ...approvalSettings,
-      sandbox: permissionMode
+      includeTurns: true
     });
     const thread = asThreadStartResult(result).thread;
-    this.#threadApprovalContexts.set(thread.id, { workspacePath, permissionMode });
+    if (thread.id !== threadId) {
+      throw new Error("Codex returned a different conversation than the one requested.");
+    }
+    if (typeof thread.cwd !== "string" || thread.cwd.length === 0) {
+      throw new Error("Codex did not identify the conversation workspace.");
+    }
+    const [threadWorkspace, selectedWorkspace] = await Promise.all([
+      canonicalDirectory(thread.cwd),
+      canonicalDirectory(workspacePath)
+    ]);
+    if (threadWorkspace !== selectedWorkspace) {
+      throw new Error("This conversation does not belong to the selected workspace.");
+    }
     const history = mapThreadHistory(thread);
     if (!history) {
       throw new Error("Codex returned an unexpected conversation history response.");
@@ -206,7 +238,7 @@ export class CodexProcess {
   }
 
   async startTurn(input: {
-    workspacePath: string;
+    workspaceSet: WorkspaceSet;
     threadId?: string | undefined;
     prompt: string;
     permissionMode: PermissionMode;
@@ -214,26 +246,50 @@ export class CodexProcess {
   }): Promise<{ threadId: string; turnId: string }> {
     await this.ensureStarted();
     const approvalSettings = this.#approvalSettings();
-    const threadId =
-      input.threadId ??
-      (await this.#startThread(input.workspacePath, input.permissionMode, input.selectedModel));
+    const effectiveMode = this.#effectivePermissionMode(input.permissionMode);
+    let threadId = input.threadId;
+    if (threadId && !this.#loadedThreadIds.has(threadId)) {
+      const thread = await this.#resumeThread(
+        threadId,
+        input.workspaceSet,
+        effectiveMode,
+        input.selectedModel
+      );
+      threadId = thread.id;
+    } else if (threadId) {
+      const currentPrimary = this.#threadApprovalContexts.get(threadId)?.workspacePaths[0];
+      if (currentPrimary && currentPrimary !== input.workspaceSet.primary.path) {
+        throw new Error("The primary workspace cannot change after a conversation is created.");
+      }
+    }
+    threadId ??= await this.#startThread(input.workspaceSet, effectiveMode, input.selectedModel);
     this.#threadApprovalContexts.set(threadId, {
-      workspacePath: input.workspacePath,
-      permissionMode: input.permissionMode
+      workspacePaths: workspacePaths(input.workspaceSet),
+      permissionMode: effectiveMode
     });
-    const before = await captureWorkspaceSnapshot(input.workspacePath);
+    const before = await Promise.all(
+      workspacePaths(input.workspaceSet).map(captureWorkspaceSnapshot)
+    );
     const result = await this.#request("turn/start", {
       threadId,
       clientUserMessageId: secureId("user_msg"),
       input: [{ type: "text", text: input.prompt, text_elements: [] }],
       model: normalizeSelectedModel(input.selectedModel),
-      cwd: input.workspacePath,
+      cwd: input.workspaceSet.primary.path,
       ...approvalSettings,
-      sandboxPolicy: sandboxPolicy(input.permissionMode, input.workspacePath)
+      sandboxPolicy: sandboxPolicy(effectiveMode, workspacePaths(input.workspaceSet))
     });
     const turnId = asTurnStartResult(result).turn.id;
-    this.#activeSnapshots.set(turnId, { workspacePath: input.workspacePath, snapshot: before });
+    this.#activeSnapshots.set(turnId, {
+      workspaceSet: input.workspaceSet,
+      snapshots: before
+    });
+    this.#activeTurnThreads.set(turnId, threadId);
     return { threadId, turnId };
+  }
+
+  hasActiveTurn(threadId: string): boolean {
+    return [...this.#activeTurnThreads.values()].some((activeThreadId) => activeThreadId === threadId);
   }
 
   async steerTurn(threadId: string, turnId: string, prompt: string): Promise<void> {
@@ -249,6 +305,8 @@ export class CodexProcess {
   async interruptTurn(threadId: string, turnId: string): Promise<void> {
     await this.ensureStarted();
     await this.#request("turn/interrupt", { threadId, turnId });
+    this.#activeTurnThreads.delete(turnId);
+    await this.#finalizeTurnSnapshot(turnId);
   }
 
   async respondToApproval(approvalId: string, decision: "approve" | "reject" | "cancel"): Promise<void> {
@@ -271,9 +329,17 @@ export class CodexProcess {
       turnId: pending.turnId,
       status: decision === "cancel" ? "interrupted" : "running"
     });
+    if (decision === "cancel" && pending.turnId) {
+      this.#activeTurnThreads.delete(pending.turnId);
+      await this.#finalizeTurnSnapshot(pending.turnId);
+    }
   }
 
   stop(): void {
+    this.#loadedThreadIds.clear();
+    this.#activeSnapshots.clear();
+    this.#activeTurnThreads.clear();
+    this.#threadApprovalContexts.clear();
     if (this.#child && !this.#child.killed) {
       this.#child.kill("SIGTERM");
     }
@@ -283,7 +349,8 @@ export class CodexProcess {
     await this.detectVersion();
     this.#setState("starting");
     this.#jsonl = new JsonlBuffer();
-    this.#child = spawn("codex", ["app-server", "--stdio"], {
+    this.#loadedThreadIds.clear();
+    this.#child = spawn(this.#command, ["app-server", "--stdio"], {
       stdio: ["pipe", "pipe", "pipe"],
       shell: false
     });
@@ -307,6 +374,9 @@ export class CodexProcess {
     this.#child.on("exit", (code, signal) => {
       const message = `Codex app-server exited${code === null ? "" : ` with code ${code}`}${signal ? ` (${signal})` : ""}.`;
       this.#rejectAll(new Error(message));
+      this.#loadedThreadIds.clear();
+      this.#activeTurnThreads.clear();
+      this.#activeSnapshots.clear();
       if (this.#state !== "unavailable") {
         this.#setState(code === 0 ? "unavailable" : "crashed", message);
       }
@@ -345,21 +415,51 @@ export class CodexProcess {
   }
 
   async #startThread(
-    workspacePath: string,
+    workspaceSet: WorkspaceSet,
     permissionMode: PermissionMode,
     selectedModel?: string | null | undefined
   ): Promise<string> {
     const approvalSettings = this.#approvalSettings();
     const result = await this.#request("thread/start", {
       model: normalizeSelectedModel(selectedModel),
-      cwd: workspacePath,
+      cwd: workspaceSet.primary.path,
       ...approvalSettings,
       sandbox: permissionMode,
       threadSource: "appServer"
     });
-    const threadId = asThreadStartResult(result).thread.id;
-    this.#threadApprovalContexts.set(threadId, { workspacePath, permissionMode });
+    const thread = asThreadStartResult(result).thread;
+    await assertThreadPrimaryWorkspace(thread, workspaceSet.primary.path);
+    const threadId = thread.id;
+    this.#loadedThreadIds.add(threadId);
+    this.#threadApprovalContexts.set(threadId, {
+      workspacePaths: workspacePaths(workspaceSet),
+      permissionMode
+    });
     return threadId;
+  }
+
+  async #resumeThread(
+    threadId: string,
+    workspaceSet: WorkspaceSet,
+    permissionMode: PermissionMode,
+    selectedModel?: string | null | undefined
+  ): Promise<ThreadStartResult["thread"]> {
+    const approvalSettings = this.#approvalSettings();
+    const result = await this.#request("thread/resume", {
+      threadId,
+      model: normalizeSelectedModel(selectedModel),
+      cwd: workspaceSet.primary.path,
+      ...approvalSettings,
+      sandbox: permissionMode
+    });
+    const thread = asThreadStartResult(result).thread;
+    await assertThreadPrimaryWorkspace(thread, workspaceSet.primary.path);
+    this.#loadedThreadIds.add(thread.id);
+    this.#threadApprovalContexts.set(thread.id, {
+      workspacePaths: workspacePaths(workspaceSet),
+      permissionMode
+    });
+    return thread;
   }
 
   #request(method: string, params: unknown, timeoutMs = 120_000): Promise<unknown> {
@@ -431,6 +531,15 @@ export class CodexProcess {
       this.#trackFileChangePaths(message);
       const events = mapServerNotification(message);
       for (const event of events) {
+        if (
+          event.type === "turn_state" &&
+          event.turnId &&
+          ["completed", "failed", "interrupted"].includes(event.status)
+        ) {
+          this.#activeTurnThreads.delete(event.turnId);
+        }
+      }
+      for (const event of this.#attachWorkspacePaths(events)) {
         this.#emit(event);
       }
       await this.#maybeSnapshotCompletedTurn(events);
@@ -480,6 +589,25 @@ export class CodexProcess {
       turnId: approval.turnId
     };
 
+    if (
+      this.#runMode === "super-straight-through" &&
+      isLocalExecutionApprovalMethod(method)
+    ) {
+      this.#sendApprovalDecision(pending, "reject");
+      this.#emit({
+        type: "activity",
+        item: {
+          id: `super-straight-through-rejection-${approval.id}`,
+          kind: "approval",
+          title: "Super-straight-through blocked an escalation",
+          status: "rejected",
+          detail: "The request could not run inside the selected workspace with network access disabled.",
+          completedAt: Date.now()
+        }
+      });
+      return;
+    }
+
     if (this.#runMode === "straight-through") {
       const context = approval.threadId
         ? this.#threadApprovalContexts.get(approval.threadId)
@@ -487,7 +615,7 @@ export class CodexProcess {
       const routing = await classifyStraightThroughApproval(
         method,
         rawParams,
-        context?.workspacePath,
+        context?.workspacePaths,
         context?.permissionMode,
         approval.itemId ? this.#fileChangePaths.get(approval.itemId) : undefined
       );
@@ -522,43 +650,86 @@ export class CodexProcess {
 
   async #maybeSnapshotCompletedTurn(events: ControllerEvent[]): Promise<void> {
     for (const event of events) {
-      if (event.type !== "turn_state" || event.status !== "completed" || !event.turnId) {
+      if (
+        event.type !== "turn_state" ||
+        !["completed", "failed", "interrupted"].includes(event.status) ||
+        !event.turnId
+      ) {
         continue;
       }
-      const active = this.#activeSnapshots.get(event.turnId);
-      if (!active) {
-        continue;
+      await this.#finalizeTurnSnapshot(event.turnId);
+    }
+  }
+
+  async #finalizeTurnSnapshot(turnId: string): Promise<void> {
+    const active = this.#activeSnapshots.get(turnId);
+    if (!active) {
+      return;
+    }
+    this.#activeSnapshots.delete(turnId);
+    try {
+      const after = await Promise.all(
+        active.snapshots.map((snapshot) => captureWorkspaceSnapshot(snapshot.root))
+      );
+      const diffs = await Promise.all(
+        active.snapshots.map((snapshot, index) => diffSnapshots(snapshot, after[index]!))
+      );
+      const files = diffs.flatMap((diff) => diff.files);
+      const unifiedDiff = diffs
+        .map((diff, index) =>
+          diff.unifiedDiff.length > 0
+            ? `# Workspace: ${active.snapshots[index]!.root}\n${diff.unifiedDiff}`
+            : ""
+        )
+        .filter(Boolean)
+        .join("\n");
+      if (files.length > 0) {
+        this.#emit({ type: "changed_files", turnId, files, unifiedDiff });
       }
-      this.#activeSnapshots.delete(event.turnId);
-      try {
-        const after = await captureWorkspaceSnapshot(active.workspacePath);
-        const diff = await diffSnapshots(active.snapshot, after);
-        if (diff.files.length > 0) {
-          this.#emit({
-            type: "changed_files",
-            turnId: event.turnId,
-            files: diff.files,
-            unifiedDiff: diff.unifiedDiff
-          });
+    } catch (error) {
+      this.#emit({
+        type: "diagnostic",
+        entry: {
+          id: secureId("snapshot"),
+          level: "warning",
+          message: "Could not compare workspace snapshots",
+          detail: error instanceof Error ? error.message : "Unknown snapshot error",
+          createdAt: Date.now()
         }
-      } catch (error) {
-        this.#emit({
-          type: "diagnostic",
-          entry: {
-            id: secureId("snapshot"),
-            level: "warning",
-            message: "Could not compare workspace snapshots",
-            detail: error instanceof Error ? error.message : "Unknown snapshot error",
-            createdAt: Date.now()
-          }
-        });
-      }
+      });
     }
   }
 
   #setState(state: CodexState, detail?: string): void {
     this.#state = state;
     this.#emit({ type: "connection", state, detail });
+  }
+
+  #attachWorkspacePaths(events: ControllerEvent[]): ControllerEvent[] {
+    return events.map((event) => {
+      const turnId = event.type === "changed_files"
+        ? event.turnId
+        : event.type === "diff_updated"
+          ? event.diff.turnId
+          : null;
+      const active = turnId ? this.#activeSnapshots.get(turnId) : undefined;
+      if (!active || (event.type !== "changed_files" && event.type !== "diff_updated")) {
+        return event;
+      }
+      if (event.type === "changed_files") {
+        return {
+          ...event,
+          files: event.files.map((file) => identifyChangedFileWorkspace(file, active.workspaceSet))
+        };
+      }
+      return {
+        ...event,
+        diff: {
+          ...event.diff,
+          files: event.diff.files.map((file) => identifyChangedFileWorkspace(file, active.workspaceSet))
+        }
+      };
+    });
   }
 
   #emit(event: ControllerEvent): void {
@@ -618,6 +789,13 @@ export class CodexProcess {
     return approvalProtocolSettings(this.#runMode);
   }
 
+  #effectivePermissionMode(requestedMode: PermissionMode): PermissionMode {
+    if (!this.#runMode) {
+      throw new Error("Choose a run mode before starting or resuming Codex work.");
+    }
+    return effectivePermissionMode(this.#runMode, requestedMode);
+  }
+
   #sendApprovalDecision(
     pending: PendingApproval,
     decision: "approve" | "reject" | "cancel"
@@ -643,21 +821,61 @@ export class CodexProcess {
       });
       return;
     }
+    if (pending.method === "execCommandApproval" || pending.method === "applyPatchApproval") {
+      this.#respond(pending.protocolRequestId, {
+        decision: decision === "approve" ? "approved" : decision === "cancel" ? "abort" : "denied"
+      });
+      return;
+    }
     this.#respondError(pending.protocolRequestId, -32000, "Request declined by local UI.");
   }
 }
 
-function sandboxPolicy(mode: PermissionMode, workspacePath: string): Record<string, unknown> {
+function sandboxPolicy(mode: PermissionMode, selectedWorkspacePaths: string[]): Record<string, unknown> {
   if (mode === "read-only") {
     return { type: "readOnly", networkAccess: false };
   }
   return {
     type: "workspaceWrite",
-    writableRoots: [workspacePath],
+    writableRoots: selectedWorkspacePaths,
     networkAccess: false,
     excludeTmpdirEnvVar: false,
     excludeSlashTmp: false
   };
+}
+
+function workspacePaths(workspaceSet: WorkspaceSet): string[] {
+  return [workspaceSet.primary.path, ...workspaceSet.linked.map((workspace) => workspace.path)];
+}
+
+async function assertThreadPrimaryWorkspace(
+  thread: ThreadStartResult["thread"],
+  primaryWorkspacePath: string
+): Promise<void> {
+  if (typeof thread.cwd !== "string" || thread.cwd.length === 0) {
+    throw new Error("Codex did not identify the conversation workspace.");
+  }
+  const [threadWorkspace, primaryWorkspace] = await Promise.all([
+    canonicalDirectory(thread.cwd),
+    canonicalDirectory(primaryWorkspacePath)
+  ]);
+  if (threadWorkspace !== primaryWorkspace) {
+    throw new Error("This conversation does not belong to the selected primary workspace.");
+  }
+}
+
+function identifyChangedFileWorkspace(file: ChangedFile, workspaceSet: WorkspaceSet): ChangedFile {
+  const selectedWorkspacePaths = workspacePaths(workspaceSet);
+  if (!isAbsolute(file.path)) {
+    return { ...file, workspacePath: file.workspacePath || workspaceSet.primary.path };
+  }
+  for (const workspacePath of selectedWorkspacePaths) {
+    const relativePath = relative(workspacePath, file.path);
+    if (!relativePath.startsWith("..") && !isAbsolute(relativePath)) {
+      return { ...file, workspacePath, path: relativePath || "." };
+    }
+  }
+  return { ...file, workspacePath: "" };
 }
 
 function asThreadStartResult(value: unknown): ThreadStartResult {

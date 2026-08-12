@@ -539,6 +539,7 @@ function mapFileChange(change: Record<string, unknown>): ChangedFile | null {
   const status: ChangedFileStatus =
     kindType === "add" ? "created" : kindType === "delete" ? "deleted" : stringField(kind ?? {}, "move_path") ? "renamed" : "modified";
   return {
+    workspacePath: "",
     path,
     previousPath: kind ? stringField(kind, "move_path") : undefined,
     status
@@ -556,7 +557,7 @@ function parseFilesFromUnifiedDiff(diff: string): ChangedFile[] {
       continue;
     }
     const path = rawPath.replace(/^b\//, "");
-    files.set(path, { path, status: "modified" });
+    files.set(path, { workspacePath: "", path, status: "modified" });
   }
   return [...files.values()];
 }

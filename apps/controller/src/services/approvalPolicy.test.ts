@@ -1,10 +1,12 @@
-import { mkdir, mkdtemp, realpath, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   approvalProtocolSettings,
-  classifyStraightThroughApproval
+  classifyStraightThroughApproval,
+  effectivePermissionMode,
+  isLocalExecutionApprovalMethod
 } from "./approvalPolicy.js";
 
 describe("straight-through approval policy", () => {
@@ -13,6 +15,33 @@ describe("straight-through approval policy", () => {
       approvalPolicy: "on-request",
       approvalsReviewer: "user"
     });
+    expect(approvalProtocolSettings("approval-driven")).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user"
+    });
+  });
+
+  it("uses the stable app-server approval policy in super-straight-through", () => {
+    expect(approvalProtocolSettings("super-straight-through")).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user"
+    });
+  });
+
+  it("forces workspace-write only for super-straight-through", () => {
+    expect(effectivePermissionMode("super-straight-through", "read-only")).toBe("workspace-write");
+    expect(effectivePermissionMode("straight-through", "read-only")).toBe("read-only");
+    expect(effectivePermissionMode("approval-driven", "workspace-write")).toBe("workspace-write");
+  });
+
+  it("identifies only local execution approval methods for fail-closed suppression", () => {
+    expect(isLocalExecutionApprovalMethod("item/commandExecution/requestApproval")).toBe(true);
+    expect(isLocalExecutionApprovalMethod("item/fileChange/requestApproval")).toBe(true);
+    expect(isLocalExecutionApprovalMethod("item/permissions/requestApproval")).toBe(true);
+    expect(isLocalExecutionApprovalMethod("execCommandApproval")).toBe(true);
+    expect(isLocalExecutionApprovalMethod("applyPatchApproval")).toBe(true);
+    expect(isLocalExecutionApprovalMethod("mcpServer/elicitation/request")).toBe(false);
+    expect(isLocalExecutionApprovalMethod("item/tool/call")).toBe(false);
   });
 
   it("never auto-approves command escalations", async () => {
@@ -48,6 +77,31 @@ describe("straight-through approval policy", () => {
         workspace,
         "workspace-write",
         [join(workspace, "new-file.txt")]
+      )
+    ).resolves.toMatchObject({ action: "auto-approve" });
+  });
+
+  it("accepts verified changes and permissions in any selected workspace root", async () => {
+    const primary = await mkdtemp(join(tmpdir(), "clw-approval-primary-"));
+    const linked = await mkdtemp(join(tmpdir(), "clw-approval-linked-"));
+    const linkedFile = join(linked, "linked.txt");
+    await writeFile(linkedFile, "linked\n");
+
+    await expect(
+      classifyStraightThroughApproval(
+        "item/fileChange/requestApproval",
+        { grantRoot: linked },
+        [primary, linked],
+        "workspace-write",
+        [join(linked, "new-file.txt")]
+      )
+    ).resolves.toMatchObject({ action: "auto-approve" });
+
+    await expect(
+      classifyStraightThroughApproval(
+        "item/permissions/requestApproval",
+        { permissions: { network: null, fileSystem: { read: [linkedFile], write: null } } },
+        [primary, linked]
       )
     ).resolves.toMatchObject({ action: "auto-approve" });
   });

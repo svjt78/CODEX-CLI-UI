@@ -37,18 +37,29 @@ import type {
   PromptTemplate,
   RunMode,
   TurnStatus,
-  WorkspaceInfo
+  WorkspaceInfo,
+  WorkspaceSet
 } from "@codex-local/shared";
 import { renderTemplate } from "@codex-local/shared";
 
 type View = "conversation" | "templates" | "settings" | "diagnostics";
 
+interface HistoryLoadState {
+  requestId: string;
+  threadId: string;
+  title: string;
+  status: "loading" | "failed";
+  message?: string | undefined;
+}
+
 interface AppState {
   bootstrap: BootstrapPayload | null;
   wsState: "connecting" | "connected" | "disconnected";
   activeWorkspace: WorkspaceInfo | null;
+  linkedWorkspaces: WorkspaceInfo[];
   workspaceInput: string;
   conversations: ConversationSummary[];
+  historyLoad: HistoryLoadState | null;
   activeThreadId: string | null;
   activeTurnId: string | null;
   turnStatus: TurnStatus;
@@ -76,8 +87,10 @@ const initialState: AppState = {
   bootstrap: null,
   wsState: "connecting",
   activeWorkspace: null,
+  linkedWorkspaces: [],
   workspaceInput: "",
   conversations: [],
+  historyLoad: null,
   activeThreadId: null,
   activeTurnId: null,
   turnStatus: "idle",
@@ -104,6 +117,7 @@ const initialState: AppState = {
 export function App() {
   const [state, setState] = useState<AppState>(initialState);
   const wsRef = useRef<WebSocket | null>(null);
+  const historyRequestCounterRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -150,6 +164,7 @@ export function App() {
   }, [state.bootstrap?.preferences.theme]);
 
   const pendingApproval = state.approvals.find((approval) => approval.status === "pending");
+  const displayedPermissionMode = effectivePermissionMode(state.runMode, state.permissionMode);
   const connectionTone = state.wsState === "connected" ? "good" : state.wsState === "connecting" ? "active" : "danger";
   const codexTone =
     state.bootstrap?.codexConnectionState === "ready"
@@ -172,7 +187,18 @@ export function App() {
       setState((current) => ({ ...current, wsState: "connected" }));
     });
     ws.addEventListener("close", () => {
-      setState((current) => ({ ...current, wsState: "disconnected" }));
+      setState((current) => ({
+        ...current,
+        wsState: "disconnected",
+        historyLoad:
+          current.historyLoad?.status === "loading"
+            ? {
+                ...current.historyLoad,
+                status: "failed",
+                message: "The controller disconnected while loading this conversation."
+              }
+            : current.historyLoad
+      }));
     });
     ws.addEventListener("message", (event) => {
       const parsed = JSON.parse(String(event.data)) as ControllerEvent;
@@ -180,12 +206,13 @@ export function App() {
     });
   }
 
-  function sendCommand(command: ClientCommand) {
+  function sendCommand(command: ClientCommand): boolean {
     if (wsRef.current?.readyState !== WebSocket.OPEN) {
       setState((current) => ({ ...current, error: "Controller connection is not open." }));
-      return;
+      return false;
     }
     wsRef.current.send(JSON.stringify(command));
+    return true;
   }
 
   async function selectRunMode(runMode: RunMode) {
@@ -248,13 +275,18 @@ export function App() {
           }
         : current.bootstrap,
       activeWorkspace: workspace,
+      linkedWorkspaces: [],
       workspaceInput: workspace.path,
       error: null,
       changedFiles: [],
       unifiedDiff: "",
       activeThreadId: null,
+      activeTurnId: null,
+      historyLoad: null,
+      turnStatus: "idle",
       messages: [],
-      activities: []
+      activities: [],
+      approvals: []
     }));
     await loadConversations(workspace.path);
   }
@@ -278,11 +310,106 @@ export function App() {
             }
           : current.bootstrap,
         activeWorkspace: payload.workspace ?? null,
+        linkedWorkspaces: [],
         workspaceInput: payload.workspace?.path ?? current.workspaceInput,
+        activeThreadId: null,
+        activeTurnId: null,
+        historyLoad: null,
+        turnStatus: "idle",
+        messages: [],
+        activities: [],
+        approvals: [],
+        changedFiles: [],
+        unifiedDiff: "",
         error: null
       }));
       await loadConversations(payload.workspace.path);
     }
+  }
+
+  async function addLinkedWorkspace() {
+    if (!state.activeWorkspace) {
+      return;
+    }
+    if (isTurnActive(state.turnStatus)) {
+      setState((current) => ({
+        ...current,
+        error: "Wait for the active turn to finish before changing workspaces."
+      }));
+      return;
+    }
+    const response = await fetch("/api/workspaces/pick", {
+      method: "POST",
+      credentials: "same-origin"
+    });
+    if (!response.ok) {
+      throw new Error(await awaitSafeText(response));
+    }
+    const payload = (await response.json()) as { cancelled: boolean; workspace?: WorkspaceInfo };
+    if (!payload.workspace) {
+      return;
+    }
+    await updateWorkspaceSet([
+      ...state.linkedWorkspaces.map((workspace) => workspace.path),
+      payload.workspace.path
+    ]);
+  }
+
+  async function removeLinkedWorkspace(path: string) {
+    if (isTurnActive(state.turnStatus)) {
+      setState((current) => ({
+        ...current,
+        error: "Wait for the active turn to finish before changing workspaces."
+      }));
+      return;
+    }
+    await updateWorkspaceSet(
+      state.linkedWorkspaces
+        .filter((workspace) => workspace.path !== path)
+        .map((workspace) => workspace.path)
+    );
+  }
+
+  async function updateWorkspaceSet(linkedWorkspacePaths: string[]) {
+    if (!state.activeWorkspace) {
+      return;
+    }
+    const endpoint = state.activeThreadId
+      ? `/api/conversations/${encodeURIComponent(state.activeThreadId)}/workspaces`
+      : "/api/workspace-sets/validate";
+    const response = await fetch(endpoint, {
+      method: state.activeThreadId ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({
+        primaryWorkspacePath: state.activeWorkspace.path,
+        linkedWorkspacePaths
+      })
+    });
+    if (!response.ok) {
+      throw new Error(await awaitSafeText(response));
+    }
+    const payload = (await response.json()) as { workspaceSet: WorkspaceSet };
+    setState((current) => ({
+      ...current,
+      activeWorkspace: payload.workspaceSet.primary,
+      linkedWorkspaces: payload.workspaceSet.linked,
+      bootstrap: current.bootstrap
+        ? {
+            ...current.bootstrap,
+            recentWorkspaces: [
+              payload.workspaceSet.primary,
+              ...payload.workspaceSet.linked,
+              ...current.bootstrap.recentWorkspaces.filter(
+                (recent) =>
+                  recent.path !== payload.workspaceSet.primary.path &&
+                  !payload.workspaceSet.linked.some((linked) => linked.path === recent.path)
+              )
+            ].slice(0, 20)
+          }
+        : current.bootstrap,
+      error: null
+    }));
   }
 
   async function removeRecentWorkspace(path: string) {
@@ -403,14 +530,64 @@ export function App() {
         { id: `local-${Date.now()}`, role: "user", text: prompt, createdAt: Date.now() }
       ]
     }));
-    sendCommand({
+    const sent = sendCommand({
       type: "start_turn",
-      workspacePath: state.activeWorkspace.path,
+      primaryWorkspacePath: state.activeWorkspace.path,
+      linkedWorkspacePaths: state.linkedWorkspaces.map((workspace) => workspace.path),
       threadId: state.activeThreadId ?? undefined,
       prompt,
-      permissionMode: state.permissionMode,
+      permissionMode: displayedPermissionMode,
       selectedModel: state.selectedModel
     });
+    if (!sent) {
+      setState((current) => ({ ...current, turnStatus: "failed" }));
+    }
+  }
+
+  function loadConversation(conversation: ConversationSummary) {
+    if (!state.activeWorkspace) {
+      return;
+    }
+    const requestId = `history-${Date.now()}-${++historyRequestCounterRef.current}`;
+    setState((current) => ({
+      ...current,
+      view: "conversation",
+      historyLoad: {
+        requestId,
+        threadId: conversation.id,
+        title: conversation.title,
+        status: "loading"
+      }
+    }));
+    const sent = sendCommand({
+      type: "read_thread",
+      requestId,
+      primaryWorkspacePath: state.activeWorkspace.path,
+      threadId: conversation.id
+    });
+    if (!sent) {
+      setState((current) =>
+        current.historyLoad?.requestId === requestId
+          ? {
+              ...current,
+              historyLoad: {
+                ...current.historyLoad,
+                status: "failed",
+                message: "Controller connection is not open."
+              }
+            }
+          : current
+      );
+    }
+  }
+
+  function retryHistoryLoad() {
+    const conversation = state.historyLoad
+      ? state.conversations.find((item) => item.id === state.historyLoad?.threadId)
+      : undefined;
+    if (conversation) {
+      loadConversation(conversation);
+    }
   }
 
   function steerTurn() {
@@ -538,6 +715,8 @@ export function App() {
                 ...current,
                 activeThreadId: null,
                 activeTurnId: null,
+                linkedWorkspaces: [],
+                historyLoad: null,
                 messages: [],
                 activities: [],
                 changedFiles: [],
@@ -553,32 +732,18 @@ export function App() {
             <button
               key={conversation.id}
               type="button"
-              className={`conversation-row ${state.activeThreadId === conversation.id ? "selected" : ""}`}
-              onClick={() => {
-                if (!state.activeWorkspace) {
-                  return;
-                }
-                setState((current) => ({
-                  ...current,
-                  activeThreadId: conversation.id,
-                  activeTurnId: null,
-                  turnStatus: "idle",
-                  messages: [],
-                  activities: [],
-                  approvals: [],
-                  changedFiles: [],
-                  unifiedDiff: ""
-                }));
-                sendCommand({
-                  type: "resume_thread",
-                  workspacePath: state.activeWorkspace.path,
-                  threadId: conversation.id,
-                  permissionMode: state.permissionMode,
-                  selectedModel: state.selectedModel
-                });
-              }}
+              className={`conversation-row ${state.activeThreadId === conversation.id ? "selected" : ""} ${state.historyLoad?.threadId === conversation.id ? `history-${state.historyLoad.status}` : ""}`}
+              aria-busy={
+                state.historyLoad?.threadId === conversation.id && state.historyLoad.status === "loading"
+              }
+              onClick={() => loadConversation(conversation)}
             >
-              <span>{conversation.title}</span>
+              <span className="conversation-title">
+                {state.historyLoad?.threadId === conversation.id && state.historyLoad.status === "loading" ? (
+                  <Loader2 aria-hidden="true" className="spin" />
+                ) : null}
+                {conversation.title}
+              </span>
               <small>{conversation.preview}</small>
             </button>
           ))}
@@ -587,9 +752,59 @@ export function App() {
 
       <main className="main-pane">
         <header className="topbar">
-          <div>
+          <div className="workspace-heading">
             <h1>{state.activeWorkspace?.displayName ?? "No workspace selected"}</h1>
             <p>{state.activeWorkspace?.path ?? "Select a folder to start local Codex work."}</p>
+            {state.activeWorkspace ? (
+              <div className="workspace-set" aria-label="Conversation workspaces">
+                <span className="workspace-chip workspace-chip-primary" title={state.activeWorkspace.path}>
+                  <strong>{state.activeWorkspace.displayName}</strong>
+                  <small>Primary</small>
+                </span>
+                {state.linkedWorkspaces.map((workspace) => (
+                  <span className="workspace-chip" title={workspace.path} key={workspace.path}>
+                    <strong>{workspace.displayName}</strong>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${workspace.displayName}`}
+                      title={
+                        isTurnActive(state.turnStatus)
+                          ? "Wait for the active turn to finish before removing a workspace"
+                          : `Remove ${workspace.path}`
+                      }
+                      disabled={isTurnActive(state.turnStatus)}
+                      onClick={() =>
+                        void removeLinkedWorkspace(workspace.path).catch((error: unknown) =>
+                          setState((current) => ({ ...current, error: String(error) }))
+                        )
+                      }
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  className="workspace-add-button"
+                  disabled={isTurnActive(state.turnStatus) || state.linkedWorkspaces.length >= 9}
+                  title={
+                    isTurnActive(state.turnStatus)
+                      ? "Wait for the active turn to finish before adding a workspace"
+                      : state.linkedWorkspaces.length >= 9
+                        ? "A conversation can use at most 10 workspaces"
+                        : "Add a workspace to this conversation"
+                  }
+                  onClick={() =>
+                    void addLinkedWorkspace().catch((error: unknown) =>
+                      setState((current) => ({ ...current, error: String(error) }))
+                    )
+                  }
+                >
+                  <FolderOpen aria-hidden="true" />
+                  Add workspace
+                </button>
+              </div>
+            ) : null}
           </div>
           <div className="status-row">
             <ModelPicker
@@ -600,13 +815,13 @@ export function App() {
               onChange={(selectedModel) => void updateSelectedModel(selectedModel)}
             />
             {state.runMode ? (
-              <StatusPill tone={state.runMode === "straight-through" ? "active" : "warning"}>
+              <StatusPill tone={runModeTone(state.runMode)}>
                 {runModeLabel(state.runMode)}
               </StatusPill>
             ) : null}
             <StatusPill tone={connectionTone}>UI {state.wsState}</StatusPill>
             <StatusPill tone={codexTone}>Codex {state.bootstrap?.codexConnectionState ?? "unknown"}</StatusPill>
-            <StatusPill tone="neutral">{state.permissionMode}</StatusPill>
+            <StatusPill tone="neutral">{displayedPermissionMode}</StatusPill>
             <StatusPill tone={state.turnStatus === "running" ? "active" : state.turnStatus === "failed" ? "danger" : "neutral"}>
               {state.turnStatus}
             </StatusPill>
@@ -632,26 +847,34 @@ export function App() {
             prompt={state.prompt}
             steerPrompt={state.steerPrompt}
             turnStatus={state.turnStatus}
-            canSend={Boolean(state.activeWorkspace) && state.wsState === "connected"}
+            historyLoad={state.historyLoad}
+            canSend={
+              Boolean(state.activeWorkspace) && state.wsState === "connected" && state.historyLoad === null
+            }
             onPromptChange={(prompt) => setState((current) => ({ ...current, prompt }))}
             onSteerChange={(steerPrompt) => setState((current) => ({ ...current, steerPrompt }))}
             onSend={startTurn}
             onSteer={steerTurn}
             onInterrupt={interruptTurn}
             onDecision={decideApproval}
+            onRetryHistory={retryHistoryLoad}
+            onDismissHistory={() => setState((current) => ({ ...current, historyLoad: null }))}
           />
         ) : null}
 
         {state.view === "templates" ? (
           <TemplatesView
             templates={state.bootstrap?.templates ?? []}
-            workspaceName={state.activeWorkspace?.displayName ?? ""}
+            workspaceName={workspaceSetDisplayName(state.activeWorkspace, state.linkedWorkspaces)}
             onUse={(template) =>
               setState((current) => ({
                 ...current,
                 view: "conversation",
                 prompt: renderTemplate(template, {
-                  workspaceName: current.activeWorkspace?.displayName ?? "",
+                  workspaceName: workspaceSetDisplayName(
+                    current.activeWorkspace,
+                    current.linkedWorkspaces
+                  ),
                   objective: "",
                   constraints: "",
                   outputFormat: "Markdown",
@@ -664,7 +887,8 @@ export function App() {
 
         {state.view === "settings" ? (
           <SettingsView
-            permissionMode={state.permissionMode}
+            permissionMode={displayedPermissionMode}
+            permissionModeLocked={state.runMode === "super-straight-through"}
             runMode={state.runMode}
             onPermissionMode={(permissionMode) => setState((current) => ({ ...current, permissionMode }))}
             theme={state.bootstrap?.preferences.theme ?? "system"}
@@ -743,6 +967,20 @@ function RunModeDialog(props: {
               <small>Pauses for every approval request, preserving the current behavior.</small>
             </span>
           </button>
+          <button
+            type="button"
+            className="run-mode-option run-mode-option-warning"
+            disabled={props.selecting}
+            onClick={() => props.onSelect("super-straight-through")}
+          >
+            <AlertTriangle aria-hidden="true" />
+            <span>
+              <strong>Super-straight-through</strong>
+              <small>
+                Suppresses local execution prompts and forces workspace-write. Network and outside-workspace access stay blocked, so some operations may fail.
+              </small>
+            </span>
+          </button>
         </div>
         {props.selecting ? (
           <div className="run-mode-progress">
@@ -764,6 +1002,7 @@ function ConversationView(props: {
   prompt: string;
   steerPrompt: string;
   turnStatus: TurnStatus;
+  historyLoad: HistoryLoadState | null;
   canSend: boolean;
   onPromptChange: (value: string) => void;
   onSteerChange: (value: string) => void;
@@ -771,6 +1010,8 @@ function ConversationView(props: {
   onSteer: () => void;
   onInterrupt: () => void;
   onDecision: (approval: ApprovalRequestView, decision: "approve" | "reject" | "cancel") => void;
+  onRetryHistory: () => void;
+  onDismissHistory: () => void;
 }) {
   const latestUser = useMemo(
     () => [...props.messages].reverse().find((message) => message.role === "user"),
@@ -785,6 +1026,36 @@ function ConversationView(props: {
   return (
     <div className={`conversation-layout turn-${props.turnStatus}`}>
       <section className="answer-stage" aria-label="Codex response">
+        {props.historyLoad ? (
+          <div
+            className={`history-load-banner history-load-${props.historyLoad.status}`}
+            role={props.historyLoad.status === "failed" ? "alert" : "status"}
+          >
+            {props.historyLoad.status === "loading" ? (
+              <Loader2 aria-hidden="true" className="spin" />
+            ) : (
+              <AlertTriangle aria-hidden="true" />
+            )}
+            <div>
+              <strong>
+                {props.historyLoad.status === "loading"
+                  ? `Loading ${props.historyLoad.title}…`
+                  : `Could not load ${props.historyLoad.title}`}
+              </strong>
+              <span>
+                {props.historyLoad.status === "loading"
+                  ? "The current conversation will remain visible until loading finishes."
+                  : (props.historyLoad.message ?? "The conversation could not be read.")}
+              </span>
+            </div>
+            {props.historyLoad.status === "failed" ? (
+              <div className="history-load-actions">
+                <button type="button" onClick={props.onRetryHistory}>Retry</button>
+                <button type="button" onClick={props.onDismissHistory}>Dismiss</button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <TurnStatusBanner status={props.turnStatus} hasAssistantText={hasAssistantText} />
         {latestUser ? (
           <article className="message message-user last-instruction">
@@ -1074,6 +1345,7 @@ function TemplatesView(props: {
 
 function SettingsView(props: {
   permissionMode: PermissionMode;
+  permissionModeLocked: boolean;
   runMode: RunMode | null;
   onPermissionMode: (mode: PermissionMode) => void;
   theme: "system" | "light" | "dark";
@@ -1088,7 +1360,7 @@ function SettingsView(props: {
     <section className="settings-grid">
       <div className="setting-row">
         <h2>Run mode</h2>
-        <StatusPill tone={props.runMode === "straight-through" ? "active" : "warning"}>
+        <StatusPill tone={props.runMode ? runModeTone(props.runMode) : "warning"}>
           {props.runMode ? runModeLabel(props.runMode) : "Not selected"}
         </StatusPill>
         <p className="muted">Locked until the local controller restarts.</p>
@@ -1106,13 +1378,16 @@ function SettingsView(props: {
       <div className="setting-row">
         <h2>Permissions</h2>
         <div className="segmented">
-          <button type="button" className={props.permissionMode === "workspace-write" ? "selected" : ""} onClick={() => props.onPermissionMode("workspace-write")}>
+          <button type="button" disabled={props.permissionModeLocked} className={props.permissionMode === "workspace-write" ? "selected" : ""} onClick={() => props.onPermissionMode("workspace-write")}>
             workspace-write
           </button>
-          <button type="button" className={props.permissionMode === "read-only" ? "selected" : ""} onClick={() => props.onPermissionMode("read-only")}>
+          <button type="button" disabled={props.permissionModeLocked} className={props.permissionMode === "read-only" ? "selected" : ""} onClick={() => props.onPermissionMode("read-only")}>
             read-only
           </button>
         </div>
+        {props.permissionModeLocked ? (
+          <p className="muted">Super-straight-through locks workspace-write for this controller launch without changing your saved preference.</p>
+        ) : null}
       </div>
       <div className="setting-row">
         <h2>Theme</h2>
@@ -1181,6 +1456,9 @@ function reduceEvent(state: AppState, event: ControllerEvent): AppState {
   if (event.type === "conversation_loaded") {
     return {
       ...state,
+      activeWorkspace: event.history.workspaceSet?.primary ?? state.activeWorkspace,
+      linkedWorkspaces: event.history.workspaceSet?.linked ?? state.linkedWorkspaces,
+      workspaceInput: event.history.workspaceSet?.primary.path ?? state.workspaceInput,
       activeThreadId: event.history.threadId,
       activeTurnId: event.history.turnId ?? null,
       turnStatus: event.history.turnStatus,
@@ -1191,12 +1469,53 @@ function reduceEvent(state: AppState, event: ControllerEvent): AppState {
       unifiedDiff: ""
     };
   }
+  if (event.type === "history_loaded") {
+    if (
+      state.historyLoad?.requestId !== event.requestId ||
+      state.historyLoad.threadId !== event.history.threadId
+    ) {
+      return state;
+    }
+    return {
+      ...state,
+      historyLoad: null,
+      error: null,
+      activeWorkspace: event.history.workspaceSet?.primary ?? state.activeWorkspace,
+      linkedWorkspaces: event.history.workspaceSet?.linked ?? [],
+      workspaceInput: event.history.workspaceSet?.primary.path ?? state.workspaceInput,
+      activeThreadId: event.history.threadId,
+      activeTurnId: event.history.turnId ?? null,
+      turnStatus: event.history.turnStatus,
+      messages: event.history.messages,
+      activities: event.history.activities,
+      approvals: [],
+      changedFiles: [],
+      unifiedDiff: ""
+    };
+  }
+  if (event.type === "history_load_failed") {
+    if (
+      state.historyLoad?.requestId !== event.requestId ||
+      state.historyLoad.threadId !== event.threadId
+    ) {
+      return state;
+    }
+    return {
+      ...state,
+      historyLoad: {
+        ...state.historyLoad,
+        status: "failed",
+        message: event.message
+      }
+    };
+  }
   if (event.type === "turn_state") {
     return {
       ...state,
       activeThreadId: event.threadId ?? state.activeThreadId,
       activeTurnId: event.turnId ?? state.activeTurnId,
-      turnStatus: event.status
+      turnStatus: event.status,
+      error: event.status === "failed" && event.detail ? event.detail : state.error
     };
   }
   if (event.type === "message") {
@@ -1322,5 +1641,33 @@ async function awaitSafeText(response: Response): Promise<string> {
 }
 
 function runModeLabel(runMode: RunMode): string {
+  if (runMode === "super-straight-through") {
+    return "Super-straight-through";
+  }
   return runMode === "straight-through" ? "Straight-through" : "Approval driven";
+}
+
+function runModeTone(runMode: RunMode): "active" | "warning" {
+  return runMode === "straight-through" ? "active" : "warning";
+}
+
+function effectivePermissionMode(
+  runMode: RunMode | null,
+  requestedMode: PermissionMode
+): PermissionMode {
+  return runMode === "super-straight-through" ? "workspace-write" : requestedMode;
+}
+
+function isTurnActive(status: TurnStatus): boolean {
+  return status === "running" || status === "waiting-for-approval";
+}
+
+function workspaceSetDisplayName(
+  primary: WorkspaceInfo | null,
+  linked: WorkspaceInfo[]
+): string {
+  if (!primary) {
+    return "";
+  }
+  return [primary.displayName, ...linked.map((workspace) => workspace.displayName)].join(", ");
 }

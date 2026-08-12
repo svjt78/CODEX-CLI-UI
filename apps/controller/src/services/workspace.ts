@@ -2,12 +2,14 @@ import { execFile } from "node:child_process";
 import { access, realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { WorkspaceInfo } from "@codex-local/shared";
+import type { WorkspaceInfo, WorkspaceSet } from "@codex-local/shared";
 
 const execFileAsync = promisify(execFile);
 
 const SKIP_OPEN_ERROR =
   "The selected path is outside the active workspace. Choose the workspace explicitly before opening files from it.";
+
+export const MAX_CONVERSATION_WORKSPACES = 10;
 
 export class WorkspaceValidationError extends Error {
   constructor(message: string) {
@@ -31,6 +33,49 @@ export async function validateWorkspace(inputPath: string): Promise<WorkspaceInf
     };
   }
   return info;
+}
+
+export async function validateWorkspaceSet(
+  primaryWorkspacePath: string,
+  linkedWorkspacePaths: string[]
+): Promise<WorkspaceSet> {
+  if (1 + linkedWorkspacePaths.length > MAX_CONVERSATION_WORKSPACES) {
+    throw new WorkspaceValidationError(
+      `A conversation can use at most ${MAX_CONVERSATION_WORKSPACES} workspaces.`
+    );
+  }
+
+  const [primary, ...linked] = await Promise.all(
+    [primaryWorkspacePath, ...linkedWorkspacePaths].map(validateWorkspace)
+  );
+  if (!primary) {
+    throw new WorkspaceValidationError("Choose a primary workspace.");
+  }
+
+  const roots = [primary, ...linked];
+  const seen = new Set<string>();
+  for (const workspace of roots) {
+    if (seen.has(workspace.path)) {
+      throw new WorkspaceValidationError(
+        `Workspace ${workspace.path} is already part of this conversation.`
+      );
+    }
+    seen.add(workspace.path);
+  }
+
+  for (let leftIndex = 0; leftIndex < roots.length; leftIndex += 1) {
+    for (let rightIndex = leftIndex + 1; rightIndex < roots.length; rightIndex += 1) {
+      const left = roots[leftIndex];
+      const right = roots[rightIndex];
+      if (left && right && (containsPath(left.path, right.path) || containsPath(right.path, left.path))) {
+        throw new WorkspaceValidationError(
+          `Workspace roots cannot overlap: ${left.path} and ${right.path}.`
+        );
+      }
+    }
+  }
+
+  return { primary, linked };
 }
 
 export async function canonicalDirectory(inputPath: string): Promise<string> {
@@ -67,6 +112,11 @@ export function assertContained(workspacePath: string, targetPath: string, messa
   if (rel.startsWith("..") || isAbsolute(rel)) {
     throw new WorkspaceValidationError(message ?? "Path escapes the active workspace.");
   }
+}
+
+function containsPath(parentPath: string, candidatePath: string): boolean {
+  const rel = relative(parentPath, candidatePath);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
 export async function isGitRepository(workspacePath: string): Promise<boolean> {
@@ -127,4 +177,3 @@ export async function openInVSCode(workspacePath: string, filePath?: string): Pr
     throw error;
   }
 }
-

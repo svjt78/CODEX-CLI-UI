@@ -54,11 +54,22 @@ http://127.0.0.1:5174
 On each controller launch, the browser requires one run-mode choice:
 
 - **Straight-through** automatically resolves only permission requests whose complete scope is verified inside the selected workspace and current permission mode. Network access, command escalations, outside-workspace paths, protected `.git`/`.codex` paths, symlink escapes, globs/special paths, and ambiguous requests still require explicit approval.
+- **Super-straight-through** suppresses local command, file-change, and permission approval prompts. It forces `workspace-write` for that controller launch while keeping writes limited to the selected workspace and network access disabled. Operations that need broader access are blocked instead of prompting; connector and MCP interactions can still request approval.
 - **Approval driven** pauses for every Codex approval request, preserving the original behavior.
 
 The choice is kept only in controller memory. Browser refreshes retain it, but stopping and restarting `npm run start` prompts again. It cannot be changed while that controller process is running.
 
 Keep the Terminal window open while using the app. Closing that Terminal process stops the local controller.
+
+## Multi-workspace conversations
+
+A conversation can use one primary workspace plus up to nine linked workspaces:
+
+1. Select the primary workspace from the sidebar.
+2. Use **Add workspace** in the conversation header to link another folder.
+3. Start or continue the conversation. Codex keeps the primary folder as its working directory and can reference every linked folder.
+
+All selected roots follow the current permission mode. In `workspace-write`, each root is an explicit writable sandbox root; in `read-only`, none of them are writable. Linked workspaces can be added or removed between turns, and the saved set is restored with the conversation. Overlapping roots are rejected so each file belongs to exactly one selected workspace.
 
 If the UI opens but reports `Codex unavailable`, authenticate Codex and restart the app:
 
@@ -122,6 +133,7 @@ npm run test:e2e
 - File paths are canonicalized and checked against the selected workspace.
 - `danger-full-access` is not exposed.
 - Straight-through mode never auto-approves network access, command escalations, outside-workspace or protected metadata access, permission-mode expansion, or requests whose scope cannot be canonicalized and verified.
+- Super-straight-through keeps the workspace sandbox and network denial in force, never exposes `danger-full-access`, and automatically rejects local requests that would need broader permissions.
 - Codex credentials are not stored by this app or sent to the browser.
 
 ## Troubleshooting

@@ -5,7 +5,8 @@ import type {
   AppPreferences,
   DiagnosticsEntry,
   PromptTemplate,
-  WorkspaceInfo
+  WorkspaceInfo,
+  WorkspaceSet
 } from "@codex-local/shared";
 import { starterTemplates } from "@codex-local/shared";
 
@@ -15,6 +16,7 @@ interface StoredState {
   templates: PromptTemplate[];
   diagnostics: DiagnosticsEntry[];
   drafts: Record<string, string>;
+  threadWorkspaceSets: Record<string, WorkspaceSet>;
 }
 
 type PreferencesPatch = {
@@ -50,7 +52,8 @@ export class StateStore {
         preferences: { ...defaultPreferences, ...(parsed.preferences ?? {}) },
         templates: mergeTemplates(Array.isArray(parsed.templates) ? parsed.templates : []),
         diagnostics: Array.isArray(parsed.diagnostics) ? parsed.diagnostics.slice(-100) : [],
-        drafts: parsed.drafts && typeof parsed.drafts === "object" ? parsed.drafts : {}
+        drafts: parsed.drafts && typeof parsed.drafts === "object" ? parsed.drafts : {},
+        threadWorkspaceSets: parseThreadWorkspaceSets(parsed.threadWorkspaceSets)
       };
     } catch {
       this.#state = {
@@ -58,7 +61,8 @@ export class StateStore {
         preferences: defaultPreferences,
         templates: starterTemplates,
         diagnostics: [],
-        drafts: {}
+        drafts: {},
+        threadWorkspaceSets: {}
       };
     }
 
@@ -91,6 +95,21 @@ export class StateStore {
   async addDiagnostic(entry: DiagnosticsEntry): Promise<void> {
     const state = await this.load();
     state.diagnostics = [...state.diagnostics, entry].slice(-100);
+    await this.save();
+  }
+
+  async getThreadWorkspaceSet(threadId: string): Promise<WorkspaceSet | null> {
+    const state = await this.load();
+    return state.threadWorkspaceSets[threadId] ?? null;
+  }
+
+  async setThreadWorkspaceSet(threadId: string, workspaceSet: WorkspaceSet): Promise<void> {
+    const state = await this.load();
+    const current = state.threadWorkspaceSets[threadId];
+    if (current && current.primary.path !== workspaceSet.primary.path) {
+      throw new Error("The primary workspace cannot change after a conversation is created.");
+    }
+    state.threadWorkspaceSets[threadId] = workspaceSet;
     await this.save();
   }
 
@@ -136,4 +155,37 @@ function mergeTemplates(stored: PromptTemplate[]): PromptTemplate[] {
     byId.set(template.id, template);
   }
   return [...byId.values()];
+}
+
+function parseThreadWorkspaceSets(value: unknown): Record<string, WorkspaceSet> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  const parsed: Record<string, WorkspaceSet> = {};
+  for (const [threadId, candidate] of Object.entries(value)) {
+    if (isWorkspaceSet(candidate)) {
+      parsed[threadId] = candidate;
+    }
+  }
+  return parsed;
+}
+
+function isWorkspaceSet(value: unknown): value is WorkspaceSet {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Partial<WorkspaceSet>;
+  return isWorkspaceInfo(candidate.primary) &&
+    Array.isArray(candidate.linked) &&
+    candidate.linked.every(isWorkspaceInfo);
+}
+
+function isWorkspaceInfo(value: unknown): value is WorkspaceInfo {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Partial<WorkspaceInfo>;
+  return typeof candidate.path === "string" &&
+    typeof candidate.displayName === "string" &&
+    typeof candidate.isGitRepository === "boolean";
 }

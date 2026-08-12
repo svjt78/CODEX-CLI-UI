@@ -8,28 +8,49 @@ export interface ApprovalRoutingDecision {
   detail: string;
 }
 
-export function approvalProtocolSettings(_runMode: RunMode): {
+interface ApprovalProtocolSettings {
   approvalPolicy: "on-request";
   approvalsReviewer: "user";
-} {
-  // The reviewer intentionally remains the user in both modes. Codex auto-review
+}
+
+export function approvalProtocolSettings(_runMode: RunMode): ApprovalProtocolSettings {
+  // The reviewer intentionally remains the user in every mode. Codex auto-review
   // is global and could approve the network or outside-workspace exceptions that
-  // straight-through mode promises will always remain explicit user decisions.
+  // the local modes promise will never grant. Super-straight-through suppression
+  // is handled by the controller so the app-server protocol remains non-experimental.
   return {
     approvalPolicy: "on-request",
     approvalsReviewer: "user"
   };
 }
 
+export function effectivePermissionMode(
+  runMode: RunMode,
+  requestedMode: PermissionMode
+): PermissionMode {
+  return runMode === "super-straight-through" ? "workspace-write" : requestedMode;
+}
+
+export function isLocalExecutionApprovalMethod(method: string): boolean {
+  return (
+    method === "item/commandExecution/requestApproval" ||
+    method === "item/fileChange/requestApproval" ||
+    method === "item/permissions/requestApproval" ||
+    method === "execCommandApproval" ||
+    method === "applyPatchApproval"
+  );
+}
+
 export async function classifyStraightThroughApproval(
   method: string,
   params: Record<string, unknown>,
-  workspacePath: string | undefined,
+  workspacePaths: string | string[] | undefined,
   permissionMode: PermissionMode | undefined = "workspace-write",
   fileChangePaths: string[] | undefined = undefined
 ): Promise<ApprovalRoutingDecision> {
-  if (!workspacePath) {
-    return requireUser("The controller could not prove which workspace owns this request.");
+  const selectedWorkspacePaths = normalizeWorkspacePaths(workspacePaths);
+  if (selectedWorkspacePaths.length === 0) {
+    return requireUser("The controller could not prove which workspaces own this request.");
   }
 
   if (method === "item/commandExecution/requestApproval") {
@@ -46,15 +67,15 @@ export async function classifyStraightThroughApproval(
       return requireUser("The requested file changes could not be correlated with verified paths.");
     }
     const grantRoot = stringValue(params.grantRoot);
-    if (grantRoot && !(await isProspectivePathInsideWorkspace(workspacePath, grantRoot))) {
-      return requireUser("The requested file-write root is outside the workspace or could not be verified.");
+    if (grantRoot && !(await isProspectivePathInsideWorkspaces(selectedWorkspacePaths, grantRoot))) {
+      return requireUser("The requested file-write root is outside the selected workspaces or could not be verified.");
     }
     for (const path of fileChangePaths) {
-      if (!(await isProspectivePathInsideWorkspace(workspacePath, path))) {
-        return requireUser(`File change target ${path} is outside the workspace or could not be verified.`);
+      if (!(await isProspectivePathInsideWorkspaces(selectedWorkspacePaths, path))) {
+        return requireUser(`File change target ${path} is outside the selected workspaces or could not be verified.`);
       }
     }
-    return autoApprove("Verified file-write access remains inside the selected workspace.");
+    return autoApprove("Verified file-write access remains inside the selected workspaces.");
   }
 
   if (method === "item/permissions/requestApproval") {
@@ -92,13 +113,13 @@ export async function classifyStraightThroughApproval(
       return requireUser("Filesystem writes are outside the selected read-only permission mode.");
     }
     for (const path of paths.values) {
-      if (!(await isExistingPathInsideWorkspace(workspacePath, path))) {
+      if (!(await isExistingPathInsideWorkspaces(selectedWorkspacePaths, path))) {
         return requireUser(
-          `Filesystem access to ${path} is outside the workspace or could not be verified.`
+          `Filesystem access to ${path} is outside the selected workspaces or could not be verified.`
         );
       }
     }
-    return autoApprove("Verified additional filesystem access remains inside the selected workspace.");
+    return autoApprove("Verified additional filesystem access remains inside the selected workspaces.");
   }
 
   return requireUser("This approval category is not safe to resolve automatically.");
@@ -150,7 +171,29 @@ function collectExplicitFilesystemPaths(fileSystem: Record<string, unknown>):
   return { ok: true, values, requestsWrite };
 }
 
-async function isExistingPathInsideWorkspace(workspacePath: string, requestedPath: string): Promise<boolean> {
+async function isExistingPathInsideWorkspaces(
+  workspacePaths: string[],
+  requestedPath: string
+): Promise<boolean> {
+  try {
+    if (!isAbsolute(requestedPath)) {
+      const primaryWorkspace = workspacePaths[0];
+      return primaryWorkspace
+        ? isExistingPathInsideWorkspace(primaryWorkspace, requestedPath)
+        : false;
+    }
+    const canonicalTarget = await realpath(resolve(requestedPath));
+    const canonicalWorkspaces = await Promise.all(workspacePaths.map(canonicalDirectory));
+    return canonicalWorkspaces.some((workspace) => isAllowedCanonicalPath(workspace, canonicalTarget));
+  } catch {
+    return false;
+  }
+}
+
+async function isExistingPathInsideWorkspace(
+  workspacePath: string,
+  requestedPath: string
+): Promise<boolean> {
   try {
     const canonicalWorkspace = await canonicalDirectory(workspacePath);
     const canonical = await resolveExistingPathInWorkspace(workspacePath, requestedPath);
@@ -158,6 +201,24 @@ async function isExistingPathInsideWorkspace(workspacePath: string, requestedPat
   } catch {
     return false;
   }
+}
+
+async function isProspectivePathInsideWorkspaces(
+  workspacePaths: string[],
+  requestedPath: string
+): Promise<boolean> {
+  if (!isAbsolute(requestedPath)) {
+    const primaryWorkspace = workspacePaths[0];
+    return primaryWorkspace
+      ? isProspectivePathInsideWorkspace(primaryWorkspace, requestedPath)
+      : false;
+  }
+  for (const workspacePath of workspacePaths) {
+    if (await isProspectivePathInsideWorkspace(workspacePath, requestedPath)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function isProspectivePathInsideWorkspace(
@@ -197,6 +258,15 @@ async function isProspectivePathInsideWorkspace(
   } catch {
     return false;
   }
+}
+
+function normalizeWorkspacePaths(workspacePaths: string | string[] | undefined): string[] {
+  if (typeof workspacePaths === "string") {
+    return workspacePaths.length > 0 ? [workspacePaths] : [];
+  }
+  return Array.isArray(workspacePaths)
+    ? workspacePaths.filter((path) => typeof path === "string" && path.length > 0)
+    : [];
 }
 
 function isAllowedCanonicalPath(canonicalWorkspace: string, canonicalTarget: string): boolean {

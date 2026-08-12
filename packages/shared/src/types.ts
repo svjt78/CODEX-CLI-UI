@@ -1,6 +1,6 @@
 export type PermissionMode = "read-only" | "workspace-write";
 
-export type RunMode = "approval-driven" | "straight-through";
+export type RunMode = "approval-driven" | "straight-through" | "super-straight-through";
 
 export type CodexConnectionState =
   | "starting"
@@ -25,6 +25,11 @@ export interface WorkspaceInfo {
   displayName: string;
   isGitRepository: boolean;
   warning?: string | undefined;
+}
+
+export interface WorkspaceSet {
+  primary: WorkspaceInfo;
+  linked: WorkspaceInfo[];
 }
 
 export interface ConversationSummary {
@@ -52,6 +57,7 @@ export interface ConversationHistory {
   turnStatus: TurnStatus;
   messages: ConversationMessage[];
   activities: ActivityItem[];
+  workspaceSet?: WorkspaceSet | undefined;
 }
 
 export type ActivityKind =
@@ -79,6 +85,7 @@ export interface ActivityItem {
 export type ChangedFileStatus = "created" | "modified" | "renamed" | "deleted";
 
 export interface ChangedFile {
+  workspacePath: string;
   path: string;
   previousPath?: string | undefined;
   status: ChangedFileStatus;
@@ -164,6 +171,8 @@ export type ControllerEvent =
   | { type: "connection"; state: CodexConnectionState; detail?: string | undefined }
   | { type: "thread_started"; conversation: ConversationSummary }
   | { type: "conversation_loaded"; history: ConversationHistory }
+  | { type: "history_loaded"; requestId: string; history: ConversationHistory }
+  | { type: "history_load_failed"; requestId: string; threadId: string; message: string }
   | {
       type: "turn_state";
       threadId?: string | undefined;
@@ -190,7 +199,8 @@ export type ControllerEvent =
 export type ClientCommand =
   | {
       type: "start_turn";
-      workspacePath: string;
+      primaryWorkspacePath: string;
+      linkedWorkspacePaths: string[];
       threadId?: string | undefined;
       prompt: string;
       permissionMode: PermissionMode;
@@ -198,10 +208,17 @@ export type ClientCommand =
     }
   | {
       type: "resume_thread";
-      workspacePath: string;
+      primaryWorkspacePath: string;
+      linkedWorkspacePaths: string[];
       threadId: string;
       permissionMode: PermissionMode;
       selectedModel?: string | null | undefined;
+    }
+  | {
+      type: "read_thread";
+      requestId: string;
+      primaryWorkspacePath: string;
+      threadId: string;
     }
   | { type: "steer_turn"; threadId: string; turnId: string; prompt: string }
   | { type: "interrupt_turn"; threadId: string; turnId: string }

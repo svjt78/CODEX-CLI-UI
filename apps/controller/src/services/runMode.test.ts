@@ -14,4 +14,11 @@ describe("launch run mode", () => {
     launchMode.select("approval-driven");
     expect(() => launchMode.select("straight-through")).toThrow(RunModeLockedError);
   });
+
+  it("accepts super-straight-through as a launch-scoped choice", () => {
+    const launchMode = new LaunchRunMode();
+    expect(launchMode.select("super-straight-through")).toBe("super-straight-through");
+    expect(launchMode.select("super-straight-through")).toBe("super-straight-through");
+    expect(() => launchMode.select("straight-through")).toThrow(RunModeLockedError);
+  });
 });

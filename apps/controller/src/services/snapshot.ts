@@ -90,13 +90,19 @@ export async function diffSnapshots(before: WorkspaceSnapshot, after: WorkspaceS
     const afterFile = after.files.get(path);
     if (!afterFile) {
       deletedByHash.set(beforeFile.hash, beforeFile);
-      files.push({ path, status: "deleted" });
+      files.push({ workspacePath: before.root, path, status: "deleted" });
       patches.push(createPatch(path, beforeFile.text, null));
       continue;
     }
     if (beforeFile.hash !== afterFile.hash) {
       const counts = countPatchLines(beforeFile.text, afterFile.text);
-      files.push({ path, status: "modified", additions: counts.additions, deletions: counts.deletions });
+      files.push({
+        workspacePath: before.root,
+        path,
+        status: "modified",
+        additions: counts.additions,
+        deletions: counts.deletions
+      });
       patches.push(createPatch(path, beforeFile.text, afterFile.text));
     }
   }
@@ -114,11 +120,22 @@ export async function diffSnapshots(before: WorkspaceSnapshot, after: WorkspaceS
       if (deletedIndex >= 0) {
         files.splice(deletedIndex, 1);
       }
-      files.push({ path, previousPath: renamedFrom.path, status: "renamed" });
+      files.push({
+        workspacePath: before.root,
+        path,
+        previousPath: renamedFrom.path,
+        status: "renamed"
+      });
       continue;
     }
     const counts = countPatchLines(null, afterFile.text);
-    files.push({ path, status: "created", additions: counts.additions, deletions: counts.deletions });
+    files.push({
+      workspacePath: before.root,
+      path,
+      status: "created",
+      additions: counts.additions,
+      deletions: counts.deletions
+    });
     patches.push(createPatch(path, null, afterFile.text));
   }
 
@@ -172,4 +189,3 @@ function looksText(bytes: Buffer): boolean {
   }
   return sample.length === 0 || suspicious / sample.length < 0.1;
 }
-

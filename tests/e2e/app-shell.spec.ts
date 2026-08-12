@@ -27,10 +27,10 @@ test("loads the PWA shell", async ({ page }) => {
   await expect(page.locator(".topbar p")).toContainText(canonicalWorkspace);
   await expect(page.locator(".status-row").getByText("Codex ready")).toBeVisible();
 
-  const selectedMode = (await page.locator(".status-row").textContent())?.includes("Straight-through")
+  const selectedModeText = await page.locator(".status-row").textContent();
+  const attemptedMode = selectedModeText?.includes("Approval driven")
     ? "straight-through"
     : "approval-driven";
-  const attemptedMode = selectedMode === "straight-through" ? "approval-driven" : "straight-through";
   const changeStatus = await page.evaluate(async (runMode) => {
     const response = await fetch("/api/run-mode", {
       method: "POST",
@@ -71,34 +71,47 @@ test("requires a launch-scoped run mode before connecting", async ({ page }) => 
     Object.defineProperty(window, "WebSocket", { value: FakeWebSocket });
   });
 
-  await routeBootstrap(page, null);
+  await routeBootstrap(page, null, "read-only");
   await routeModels(page, []);
   await page.route("**/api/run-mode", async (route) => {
     selectedRunMode = route.request().postDataJSON();
     await route.fulfill({
       contentType: "application/json",
-      body: JSON.stringify({ runMode: "straight-through" })
+      body: JSON.stringify({ runMode: "super-straight-through" })
     });
   });
 
   await page.goto("/");
   const dialog = page.getByRole("dialog", { name: "Choose how this run handles approvals" });
   await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /Approval driven/ })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /^Straight-through/ })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /Super-straight-through/ })).toContainText(
+    "Network and outside-workspace access stay blocked"
+  );
   await expect(page.getByLabel("Workspace path")).toBeVisible();
-  await dialog.getByRole("button", { name: /Straight-through/ }).click();
+  await dialog.getByRole("button", { name: /Super-straight-through/ }).click();
 
   await expect(dialog).toBeHidden();
-  await expect.poll(() => JSON.stringify(selectedRunMode)).toBe('{"runMode":"straight-through"}');
-  await expect(page.locator(".status-row")).toContainText("Straight-through");
+  await expect.poll(() => JSON.stringify(selectedRunMode)).toBe('{"runMode":"super-straight-through"}');
+  await expect(page.locator(".status-row")).toContainText("Super-straight-through");
+  await expect(page.locator(".status-row")).toContainText("workspace-write");
   await page.getByRole("button", { name: "Settings" }).click();
   await expect(page.locator(".settings-grid")).toContainText("Locked until the local controller restarts.");
+  await expect(page.locator(".settings-grid")).toContainText(
+    "locks workspace-write for this controller launch without changing your saved preference"
+  );
+  await expect(page.getByRole("button", { name: "workspace-write" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "read-only" })).toBeDisabled();
 });
 
 test("loads saved messages when a history row is selected", async ({ page }) => {
   const workspace = await mkdtemp(join(tmpdir(), "clw-ui-history-"));
   const canonicalWorkspace = await realpath(workspace);
+  const linkedWorkspace = await realpath(await mkdtemp(join(tmpdir(), "clw-ui-history-linked-")));
 
-  await page.addInitScript(() => {
+  await page.addInitScript((roots) => {
+    (window as unknown as { __historyCommands: unknown[] }).__historyCommands = [];
     class FakeWebSocket extends EventTarget {
       static readonly CONNECTING = 0;
       static readonly OPEN = 1;
@@ -113,15 +126,17 @@ test("loads saved messages when a history row is selected", async ({ page }) => 
       }
 
       send(data: string) {
-        const command = JSON.parse(data) as { type?: string; threadId?: string };
-        if (command.type !== "resume_thread") {
+        const command = JSON.parse(data) as { type?: string; requestId?: string; threadId?: string };
+        if (command.type !== "read_thread") {
           return;
         }
+        (window as unknown as { __historyCommands: unknown[] }).__historyCommands.push(command);
         setTimeout(() => {
           this.dispatchEvent(
             new MessageEvent("message", {
               data: JSON.stringify({
-                type: "conversation_loaded",
+                type: "history_loaded",
+                requestId: command.requestId,
                 history: {
                   threadId: command.threadId ?? "thread-history",
                   turnId: "turn-history",
@@ -140,6 +155,20 @@ test("loads saved messages when a history row is selected", async ({ page }) => 
                       createdAt: Date.now()
                     }
                   ],
+                  workspaceSet: {
+                    primary: {
+                      path: roots.primary,
+                      displayName: "History primary",
+                      isGitRepository: false
+                    },
+                    linked: [
+                      {
+                        path: roots.linked,
+                        displayName: "History linked",
+                        isGitRepository: false
+                      }
+                    ]
+                  },
                   activities: [
                     {
                       id: "cmd-history",
@@ -153,7 +182,7 @@ test("loads saved messages when a history row is selected", async ({ page }) => 
               })
             })
           );
-        }, 25);
+        }, 75);
       }
 
       close() {
@@ -163,9 +192,9 @@ test("loads saved messages when a history row is selected", async ({ page }) => 
     }
 
     Object.defineProperty(window, "WebSocket", { value: FakeWebSocket });
-  });
+  }, { primary: canonicalWorkspace, linked: linkedWorkspace });
 
-  await routeBootstrap(page);
+  await routeBootstrap(page, "super-straight-through");
   await routeWorkspace(page, canonicalWorkspace);
   await page.route("**/api/conversations?**", async (route) => {
     await route.fulfill({
@@ -191,10 +220,173 @@ test("loads saved messages when a history row is selected", async ({ page }) => 
   await page.getByRole("button", { name: "Use path" }).click();
   await page.getByRole("button", { name: /Previous analysis/ }).click();
 
+  await expect(page.getByRole("status")).toContainText("Loading Previous analysis");
   await expect(page.locator(".turn-status-banner")).toContainText("Completed");
   await expect(page.locator(".last-instruction")).toContainText("Review this workspace");
   await expect(page.locator(".final-response-body")).toContainText("This is the saved answer.");
   await expect(page.locator(".activity-summary")).toContainText("1 recorded step");
+  await expect(page.getByLabel("Conversation workspaces")).toContainText("History linked");
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        JSON.stringify((window as unknown as { __historyCommands: unknown[] }).__historyCommands)
+      )
+    )
+    .toContain('"type":"read_thread"');
+});
+
+test("preserves visible history and supports failure, dismiss, retry, and stale responses", async ({ page }) => {
+  const workspace = await mkdtemp(join(tmpdir(), "clw-ui-history-recovery-"));
+  const canonicalWorkspace = await realpath(workspace);
+
+  await page.addInitScript(() => {
+    class FakeWebSocket extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      readyState = FakeWebSocket.OPEN;
+      targetAttempts = 0;
+
+      constructor(_url: string) {
+        super();
+        setTimeout(() => this.dispatchEvent(new Event("open")), 0);
+      }
+
+      send(data: string) {
+        const command = JSON.parse(data) as { type?: string; requestId?: string; threadId?: string };
+        if (command.type !== "read_thread" || !command.requestId || !command.threadId) {
+          return;
+        }
+        const respond = (payload: unknown, delay: number) => {
+          setTimeout(() => {
+            this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+          }, delay);
+        };
+        const history = (answer: string) => ({
+          threadId: command.threadId,
+          turnId: `turn-${command.threadId}`,
+          turnStatus: "completed",
+          messages: [
+            {
+              id: `user-${command.threadId}`,
+              role: "user",
+              text: `Prompt for ${command.threadId}`,
+              createdAt: Date.now()
+            },
+            {
+              id: `assistant-${command.threadId}`,
+              role: "assistant",
+              text: answer,
+              createdAt: Date.now()
+            }
+          ],
+          activities: []
+        });
+
+        if (command.threadId === "thread-current") {
+          respond(
+            { type: "history_loaded", requestId: command.requestId, history: history("Current answer") },
+            25
+          );
+          return;
+        }
+
+        this.targetAttempts += 1;
+        if (this.targetAttempts === 1) {
+          respond(
+            {
+              type: "history_load_failed",
+              requestId: command.requestId,
+              threadId: command.threadId,
+              message: "Stored conversation is temporarily unavailable."
+            },
+            100
+          );
+          respond(
+            { type: "history_loaded", requestId: command.requestId, history: history("Stale answer") },
+            300
+          );
+          return;
+        }
+        if (this.targetAttempts === 2) {
+          respond(
+            {
+              type: "history_load_failed",
+              requestId: command.requestId,
+              threadId: command.threadId,
+              message: "Retry the stored conversation."
+            },
+            50
+          );
+          return;
+        }
+        respond(
+          { type: "history_loaded", requestId: command.requestId, history: history("Recovered answer") },
+          50
+        );
+      }
+
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+        this.dispatchEvent(new CloseEvent("close"));
+      }
+    }
+
+    Object.defineProperty(window, "WebSocket", { value: FakeWebSocket });
+  });
+
+  await routeBootstrap(page, "super-straight-through");
+  await routeWorkspace(page, canonicalWorkspace);
+  await page.route("**/api/conversations?**", async (route) => {
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        conversations: [
+          {
+            id: "thread-current",
+            workspacePath: canonicalWorkspace,
+            title: "Current history",
+            preview: "Current",
+            updatedAt: Date.now(),
+            archived: false
+          },
+          {
+            id: "thread-target",
+            workspacePath: canonicalWorkspace,
+            title: "Target history",
+            preview: "Target",
+            updatedAt: Date.now() - 1,
+            archived: false
+          }
+        ]
+      })
+    });
+  });
+  await routeModels(page, []);
+
+  await page.goto("/");
+  await page.getByLabel("Workspace path").fill(canonicalWorkspace);
+  await page.getByRole("button", { name: "Use path" }).click();
+  await page.getByRole("button", { name: /Current history/ }).click();
+  await expect(page.locator(".final-response-body")).toContainText("Current answer");
+
+  await page.getByRole("button", { name: /Target history/ }).click();
+  await expect(page.getByRole("status")).toContainText("Loading Target history");
+  await expect(page.locator(".final-response-body")).toContainText("Current answer");
+  await expect(page.getByRole("alert")).toContainText("Stored conversation is temporarily unavailable.");
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.locator(".history-load-banner")).toHaveCount(0);
+  await page.waitForTimeout(350);
+  await expect(page.locator(".final-response-body")).toContainText("Current answer");
+  await expect(page.locator(".final-response-body")).not.toContainText("Stale answer");
+
+  await page.getByRole("button", { name: /Target history/ }).click();
+  await expect(page.getByRole("alert")).toContainText("Retry the stored conversation.");
+  await page.getByRole("button", { name: "Retry" }).click();
+  await expect(page.locator(".final-response-body")).toContainText("Recovered answer");
+  await expect(page.locator(".history-load-banner")).toHaveCount(0);
 });
 
 test("does not duplicate a prompt when Codex echoes the user message", async ({ page }) => {
@@ -304,6 +496,67 @@ test("does not duplicate a prompt when Codex echoes the user message", async ({ 
   await page.waitForTimeout(100);
   await expect(page.locator(".message-user")).toHaveCount(1);
   await expect(page.locator(".message-user")).toContainText(prompt);
+});
+
+test("leaves optimistic running state when a turn fails to start", async ({ page }) => {
+  const workspace = await mkdtemp(join(tmpdir(), "clw-ui-turn-failure-"));
+  const canonicalWorkspace = await realpath(workspace);
+
+  await page.addInitScript(() => {
+    class FakeWebSocket extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      readyState = FakeWebSocket.OPEN;
+
+      constructor(_url: string) {
+        super();
+        setTimeout(() => this.dispatchEvent(new Event("open")), 0);
+      }
+
+      send(data: string) {
+        const command = JSON.parse(data) as { type?: string };
+        if (command.type === "start_turn") {
+          setTimeout(() => {
+            this.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({
+                  type: "turn_state",
+                  status: "failed",
+                  detail: "The stored conversation could not be resumed."
+                })
+              })
+            );
+          }, 25);
+        }
+      }
+
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+        this.dispatchEvent(new CloseEvent("close"));
+      }
+    }
+
+    Object.defineProperty(window, "WebSocket", { value: FakeWebSocket });
+  });
+
+  await routeBootstrap(page, "super-straight-through");
+  await routeWorkspace(page, canonicalWorkspace);
+  await routeConversations(page);
+  await routeModels(page, []);
+
+  await page.goto("/");
+  await page.getByLabel("Workspace path").fill(canonicalWorkspace);
+  await page.getByRole("button", { name: "Use path" }).click();
+  await page.getByPlaceholder("Send instructions to Codex").fill("Continue the work");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  await expect(page.locator(".status-row")).toContainText("failed");
+  await expect(page.locator(".error-banner")).toContainText(
+    "The stored conversation could not be resumed."
+  );
 });
 
 test("shows a clear completed final response with activity collapsed", async ({ page }) => {
@@ -613,9 +866,107 @@ test("returns to running after an approval is approved", async ({ page }) => {
   await expect(page.locator(".status-row")).toContainText("running");
 });
 
+test("adds a linked workspace to one conversation and sends every selected root", async ({ page }) => {
+  const primary = await realpath(await mkdtemp(join(tmpdir(), "clw-ui-primary-")));
+  const linked = await realpath(await mkdtemp(join(tmpdir(), "clw-ui-linked-")));
+
+  await page.addInitScript(() => {
+    (window as unknown as { __lastCommand?: unknown }).__lastCommand = undefined;
+    class FakeWebSocket extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readyState = FakeWebSocket.OPEN;
+
+      constructor(_url: string) {
+        super();
+        setTimeout(() => this.dispatchEvent(new Event("open")), 0);
+      }
+
+      send(data: string) {
+        (window as unknown as { __lastCommand?: unknown }).__lastCommand = JSON.parse(data);
+      }
+
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+    }
+    Object.defineProperty(window, "WebSocket", { value: FakeWebSocket });
+  });
+
+  await routeBootstrap(page);
+  await routeWorkspace(page, primary);
+  await routeConversations(page);
+  await routeModels(page, []);
+  await page.route("**/api/workspaces/pick", async (route) => {
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        cancelled: false,
+        workspace: {
+          path: linked,
+          displayName: basename(linked),
+          isGitRepository: false
+        }
+      })
+    });
+  });
+  await page.route("**/api/workspace-sets/validate", async (route) => {
+    const body = route.request().postDataJSON() as {
+      primaryWorkspacePath: string;
+      linkedWorkspacePaths: string[];
+    };
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        workspaceSet: {
+          primary: {
+            path: body.primaryWorkspacePath,
+            displayName: basename(body.primaryWorkspacePath),
+            isGitRepository: false
+          },
+          linked: body.linkedWorkspacePaths.map((path) => ({
+            path,
+            displayName: basename(path),
+            isGitRepository: false
+          }))
+        }
+      })
+    });
+  });
+
+  await page.goto("/");
+  await page.getByLabel("Workspace path").fill(primary);
+  await page.getByRole("button", { name: "Use path" }).click();
+  await page.getByRole("button", { name: "Add workspace" }).click();
+
+  const workspaceSet = page.getByLabel("Conversation workspaces");
+  await expect(workspaceSet).toContainText("Primary");
+  await expect(workspaceSet).toContainText(basename(linked));
+
+  await page.getByPlaceholder("Send instructions to Codex").fill("Compare both roots");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        JSON.stringify((window as unknown as { __lastCommand?: unknown }).__lastCommand)
+      )
+    )
+    .toContain(`"linkedWorkspacePaths":["${linked}"]`);
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        JSON.stringify((window as unknown as { __lastCommand?: unknown }).__lastCommand)
+      )
+    )
+    .toContain(`"primaryWorkspacePath":"${primary}"`);
+});
+
 async function routeBootstrap(
   page: Page,
-  runMode: "approval-driven" | "straight-through" | null = "approval-driven"
+  runMode: "approval-driven" | "straight-through" | "super-straight-through" | null = "approval-driven",
+  permissionMode: "read-only" | "workspace-write" = "workspace-write"
 ) {
   await page.route("**/api/bootstrap", async (route) => {
     await route.fulfill({
@@ -629,7 +980,7 @@ async function routeBootstrap(
         recentWorkspaces: [],
         preferences: {
           theme: "system",
-          permissionMode: "workspace-write",
+          permissionMode,
           externalEditor: "code",
           developerMode: false,
           selectedModel: null
