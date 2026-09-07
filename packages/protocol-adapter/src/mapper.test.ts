@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mapServerNotification, mapServerRequest, mapThreadHistory } from "./mapper.js";
+import { mapServerNotification, mapServerRequest, mapThreadHistory, mapUserInputRequest } from "./mapper.js";
 
 describe("protocol adapter", () => {
   it("maps agent deltas", () => {
@@ -33,6 +33,104 @@ describe("protocol adapter", () => {
       target: "/tmp/work",
       status: "pending"
     });
+  });
+
+  it("maps structured multiple-choice user input requests", () => {
+    expect(
+      mapUserInputRequest({
+        id: 43,
+        method: "item/tool/requestUserInput",
+        params: {
+          threadId: "t1",
+          turnId: "u1",
+          itemId: "i2",
+          autoResolutionMs: 30_000,
+          questions: [
+            {
+              id: "scope",
+              header: "Scope",
+              question: "Which scope should be used?",
+              isOther: true,
+              isSecret: false,
+              options: [
+                { label: "Focused", description: "Change only this feature." },
+                { label: "Broad", description: "Update adjacent behavior too." }
+              ]
+            }
+          ]
+        }
+      })
+    ).toMatchObject({
+      id: "43",
+      protocolRequestId: 43,
+      threadId: "t1",
+      turnId: "u1",
+      itemId: "i2",
+      autoResolutionMs: 30_000,
+      questions: [
+        {
+          id: "scope",
+          isOther: true,
+          isSecret: false,
+          options: [{ label: "Focused" }, { label: "Broad" }]
+        }
+      ],
+      status: "pending"
+    });
+  });
+
+  it("rejects user input requests without multiple unique choices", () => {
+    expect(
+      mapUserInputRequest({
+        id: 44,
+        method: "item/tool/requestUserInput",
+        params: {
+          threadId: "t1",
+          turnId: "u1",
+          itemId: "i3",
+          questions: [
+            {
+              id: "scope",
+              header: "Scope",
+              question: "Which scope should be used?",
+              options: [{ label: "Focused", description: "Only one choice." }]
+            }
+          ]
+        }
+      })
+    ).toBeNull();
+
+    expect(
+      mapUserInputRequest({
+        id: 45,
+        method: "item/tool/requestUserInput",
+        params: {
+          threadId: "t1",
+          turnId: "u1",
+          itemId: "i4",
+          questions: [
+            {
+              id: "scope",
+              header: "Scope",
+              question: "Which scope should be used?",
+              options: [
+                { label: "Same", description: "First." },
+                { label: "Same", description: "Duplicate." }
+              ]
+            }
+          ]
+        }
+      })
+    ).toBeNull();
+  });
+
+  it("does not reinterpret server request cleanup as an approved action", () => {
+    expect(
+      mapServerNotification({
+        method: "serverRequest/resolved",
+        params: { threadId: "t1", requestId: 43 }
+      })
+    ).toEqual([]);
   });
 
   it("maps resumed thread turns into conversation history", () => {

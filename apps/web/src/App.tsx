@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -37,6 +37,8 @@ import type {
   PromptTemplate,
   RunMode,
   TurnStatus,
+  UserInputAnswers,
+  UserInputRequestView,
   WorkspaceInfo,
   WorkspaceSet
 } from "@codex-local/shared";
@@ -70,6 +72,7 @@ interface AppState {
   messages: ConversationMessage[];
   activities: ActivityItem[];
   approvals: ApprovalRequestView[];
+  userInputRequests: UserInputRequestView[];
   changedFiles: ChangedFile[];
   unifiedDiff: string;
   prompt: string;
@@ -101,6 +104,7 @@ const initialState: AppState = {
   messages: [],
   activities: [],
   approvals: [],
+  userInputRequests: [],
   changedFiles: [],
   unifiedDiff: "",
   prompt: "",
@@ -164,6 +168,7 @@ export function App() {
   }, [state.bootstrap?.preferences.theme]);
 
   const pendingApproval = state.approvals.find((approval) => approval.status === "pending");
+  const pendingUserInputRequests = state.userInputRequests.filter((request) => request.status === "pending");
   const displayedPermissionMode = effectivePermissionMode(state.runMode, state.permissionMode);
   const connectionTone = state.wsState === "connected" ? "good" : state.wsState === "connecting" ? "active" : "danger";
   const codexTone =
@@ -286,7 +291,8 @@ export function App() {
       turnStatus: "idle",
       messages: [],
       activities: [],
-      approvals: []
+      approvals: [],
+      userInputRequests: []
     }));
     await loadConversations(workspace.path);
   }
@@ -319,6 +325,7 @@ export function App() {
         messages: [],
         activities: [],
         approvals: [],
+        userInputRequests: [],
         changedFiles: [],
         unifiedDiff: "",
         error: null
@@ -610,6 +617,10 @@ export function App() {
     sendCommand({ type: "approval_decision", approvalId: approval.id, decision });
   }
 
+  function respondToUserInput(request: UserInputRequestView, answers: UserInputAnswers): boolean {
+    return sendCommand({ type: "user_input_response", requestId: request.id, answers });
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -719,6 +730,8 @@ export function App() {
                 historyLoad: null,
                 messages: [],
                 activities: [],
+                approvals: [],
+                userInputRequests: [],
                 changedFiles: [],
                 unifiedDiff: "",
                 turnStatus: "idle"
@@ -844,6 +857,7 @@ export function App() {
             activities={state.activities}
             approvals={state.approvals}
             pendingApproval={pendingApproval}
+            pendingUserInputRequests={pendingUserInputRequests}
             prompt={state.prompt}
             steerPrompt={state.steerPrompt}
             turnStatus={state.turnStatus}
@@ -857,6 +871,7 @@ export function App() {
             onSteer={steerTurn}
             onInterrupt={interruptTurn}
             onDecision={decideApproval}
+            onUserInput={respondToUserInput}
             onRetryHistory={retryHistoryLoad}
             onDismissHistory={() => setState((current) => ({ ...current, historyLoad: null }))}
           />
@@ -999,6 +1014,7 @@ function ConversationView(props: {
   activities: ActivityItem[];
   approvals: ApprovalRequestView[];
   pendingApproval: ApprovalRequestView | undefined;
+  pendingUserInputRequests: UserInputRequestView[];
   prompt: string;
   steerPrompt: string;
   turnStatus: TurnStatus;
@@ -1010,6 +1026,7 @@ function ConversationView(props: {
   onSteer: () => void;
   onInterrupt: () => void;
   onDecision: (approval: ApprovalRequestView, decision: "approve" | "reject" | "cancel") => void;
+  onUserInput: (request: UserInputRequestView, answers: UserInputAnswers) => boolean;
   onRetryHistory: () => void;
   onDismissHistory: () => void;
 }) {
@@ -1066,6 +1083,9 @@ function ConversationView(props: {
         {props.pendingApproval ? (
           <ApprovalCard approval={props.pendingApproval} onDecision={props.onDecision} />
         ) : null}
+        {props.pendingUserInputRequests.map((request) => (
+          <UserInputCard key={request.id} request={request} onSubmit={props.onUserInput} />
+        ))}
         <article className="final-response-panel message-assistant">
           <div className="final-response-header">
             <div>
@@ -1084,7 +1104,7 @@ function ConversationView(props: {
         </article>
       </section>
       <section className={`composer ${props.turnStatus === "completed" ? "composer-compact" : ""}`}>
-        {props.turnStatus === "running" || props.turnStatus === "waiting-for-approval" ? (
+        {isTurnActive(props.turnStatus) ? (
           <div className="steer-row">
             <textarea
               value={props.steerPrompt}
@@ -1144,6 +1164,13 @@ function statusBannerCopy(status: TurnStatus, hasAssistantText: boolean): { kick
       detail: "Review the approval request before Codex can continue."
     };
   }
+  if (status === "waiting-for-input") {
+    return {
+      kicker: "Answer needed",
+      title: "Codex needs your input",
+      detail: "Choose one option for each question before Codex can continue."
+    };
+  }
   if (status === "completed") {
     return {
       kicker: "Done",
@@ -1176,7 +1203,7 @@ function finalResponseLabel(status: TurnStatus, hasAssistantText: boolean): stri
   if (status === "completed") {
     return "Final response";
   }
-  if (status === "running" || status === "waiting-for-approval") {
+  if (status === "running" || status === "waiting-for-approval" || status === "waiting-for-input") {
     return hasAssistantText ? "Response in progress" : "Response";
   }
   return "Assistant response";
@@ -1192,6 +1219,9 @@ function finalResponseTitle(status: TurnStatus, hasAssistantText: boolean): stri
   if (status === "waiting-for-approval") {
     return "Paused for approval";
   }
+  if (status === "waiting-for-input") {
+    return "Paused for your answers";
+  }
   return hasAssistantText ? "Latest answer" : "Nothing yet";
 }
 
@@ -1203,6 +1233,169 @@ function emptyResponseText(status: TurnStatus): string {
     return "No final response text was returned.";
   }
   return "No assistant response in this conversation yet.";
+}
+
+type UserInputSelection =
+  | { kind: "option"; value: string }
+  | { kind: "other" };
+
+function UserInputCard(props: {
+  request: UserInputRequestView;
+  onSubmit: (request: UserInputRequestView, answers: UserInputAnswers) => boolean;
+}) {
+  const [selections, setSelections] = useState<Record<string, UserInputSelection | undefined>>({});
+  const [customAnswers, setCustomAnswers] = useState<Record<string, string | undefined>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const [now, setNow] = useState(Date.now());
+  const deadline = props.request.autoResolutionMs === undefined
+    ? undefined
+    : props.request.createdAt + props.request.autoResolutionMs;
+
+  useEffect(() => {
+    if (deadline === undefined) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [deadline]);
+
+  const canSubmit = props.request.questions.every((question) => {
+    const selection = selections[question.id];
+    return selection?.kind === "option" ||
+      (selection?.kind === "other" && Boolean(customAnswers[question.id]?.trim()));
+  });
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canSubmit || submitting) {
+      return;
+    }
+    const answers: UserInputAnswers = {};
+    for (const question of props.request.questions) {
+      const selection = selections[question.id];
+      const value = selection?.kind === "option"
+        ? selection.value
+        : customAnswers[question.id]?.trim();
+      if (!value) {
+        return;
+      }
+      answers[question.id] = { answers: [value] };
+    }
+    if (props.onSubmit(props.request, answers)) {
+      setSubmitting(true);
+    }
+  }
+
+  return (
+    <article className="user-input-card">
+      <div className="user-input-heading">
+        <div>
+          <span>Action needed</span>
+          <h2 id={`user-input-title-${props.request.id}`}>Codex needs your input</h2>
+        </div>
+        {deadline !== undefined ? (
+          <small className="user-input-deadline">
+            {deadline > now
+              ? `Suggested response window: ${formatRemainingTime(deadline - now)}`
+              : "Suggested response window elapsed. No answer was sent automatically."}
+          </small>
+        ) : null}
+      </div>
+      <form aria-labelledby={`user-input-title-${props.request.id}`} onSubmit={submit}>
+        {props.request.questions.map((question, questionIndex) => {
+          const selection = selections[question.id];
+          return (
+            <fieldset key={question.id} className="user-input-question">
+              <span className="user-input-header">{question.header}</span>
+              <legend>{question.question}</legend>
+              <div className="user-input-options">
+                {question.options.map((option, optionIndex) => {
+                  const optionId = `user-input-${props.request.id}-${questionIndex}-${optionIndex}`;
+                  return (
+                    <label className="user-input-option" htmlFor={optionId} key={option.label}>
+                      <input
+                        id={optionId}
+                        type="radio"
+                        name={`user-input-${props.request.id}-${question.id}`}
+                        checked={selection?.kind === "option" && selection.value === option.label}
+                        disabled={submitting}
+                        onChange={() =>
+                          setSelections((current) => ({
+                            ...current,
+                            [question.id]: { kind: "option", value: option.label }
+                          }))
+                        }
+                      />
+                      <span>
+                        <strong>{option.label}</strong>
+                        {option.description ? <small>{option.description}</small> : null}
+                      </span>
+                    </label>
+                  );
+                })}
+                {question.isOther ? (
+                  <div className="user-input-other">
+                    <label className="user-input-option" htmlFor={`user-input-other-${props.request.id}-${questionIndex}`}>
+                      <input
+                        id={`user-input-other-${props.request.id}-${questionIndex}`}
+                        type="radio"
+                        name={`user-input-${props.request.id}-${question.id}`}
+                        checked={selection?.kind === "other"}
+                        disabled={submitting}
+                        onChange={() =>
+                          setSelections((current) => ({
+                            ...current,
+                            [question.id]: { kind: "other" }
+                          }))
+                        }
+                      />
+                      <span>
+                        <strong>Other</strong>
+                        <small>Enter a custom answer.</small>
+                      </span>
+                    </label>
+                    {selection?.kind === "other" ? (
+                      <input
+                        className="user-input-custom"
+                        type={question.isSecret ? "password" : "text"}
+                        aria-label={`${question.header} custom answer`}
+                        autoComplete="off"
+                        value={customAnswers[question.id] ?? ""}
+                        disabled={submitting}
+                        onChange={(event) => {
+                          const value = event.currentTarget.value;
+                          setCustomAnswers((current) => ({
+                            ...current,
+                            [question.id]: value
+                          }));
+                        }}
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            </fieldset>
+          );
+        })}
+        <div className="user-input-actions">
+          <button type="submit" disabled={!canSubmit || submitting}>
+            {submitting ? <Loader2 aria-hidden="true" className="spin" /> : <Check aria-hidden="true" />}
+            {submitting ? "Submitting…" : "Submit answers"}
+          </button>
+        </div>
+      </form>
+    </article>
+  );
+}
+
+function formatRemainingTime(milliseconds: number): string {
+  const seconds = Math.max(0, Math.ceil(milliseconds / 1_000));
+  if (seconds < 60) {
+    return `${seconds}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const remainingSeconds = seconds % 60;
+  return remainingSeconds > 0 ? `${minutes}m ${remainingSeconds}s` : `${minutes}m`;
 }
 
 function ApprovalCard(props: {
@@ -1244,7 +1437,7 @@ function ActivityDrawer(props: { activities: ActivityItem[]; approvals: Approval
     ? `${runningCount} active step${runningCount === 1 ? "" : "s"}`
     : `${props.activities.length + props.approvals.length} recorded step${props.activities.length + props.approvals.length === 1 ? "" : "s"}`;
   return (
-    <details className="activity-drawer" open={props.turnStatus === "running" || props.turnStatus === "waiting-for-approval"}>
+    <details className="activity-drawer" open={isTurnActive(props.turnStatus)}>
       <summary className="activity-summary">
         <div>
           <h2>Activity</h2>
@@ -1465,6 +1658,7 @@ function reduceEvent(state: AppState, event: ControllerEvent): AppState {
       messages: event.history.messages,
       activities: event.history.activities,
       approvals: [],
+      userInputRequests: [],
       changedFiles: [],
       unifiedDiff: ""
     };
@@ -1489,6 +1683,7 @@ function reduceEvent(state: AppState, event: ControllerEvent): AppState {
       messages: event.history.messages,
       activities: event.history.activities,
       approvals: [],
+      userInputRequests: [],
       changedFiles: [],
       unifiedDiff: ""
     };
@@ -1542,6 +1737,21 @@ function reduceEvent(state: AppState, event: ControllerEvent): AppState {
       ...state,
       approvals: state.approvals.map((approval) =>
         approval.id === event.approvalId ? { ...approval, status: event.status } : approval
+      )
+    };
+  }
+  if (event.type === "user_input_requested") {
+    return {
+      ...state,
+      turnStatus: "waiting-for-input",
+      userInputRequests: upsertUserInputRequest(state.userInputRequests, event.request)
+    };
+  }
+  if (event.type === "user_input_resolved") {
+    return {
+      ...state,
+      userInputRequests: state.userInputRequests.map((request) =>
+        request.id === event.requestId ? { ...request, status: event.status } : request
       )
     };
   }
@@ -1632,6 +1842,19 @@ function upsertApproval(approvals: ApprovalRequestView[], next: ApprovalRequestV
   return copy;
 }
 
+function upsertUserInputRequest(
+  requests: UserInputRequestView[],
+  next: UserInputRequestView
+): UserInputRequestView[] {
+  const index = requests.findIndex((request) => request.id === next.id);
+  if (index < 0) {
+    return [...requests, next];
+  }
+  const copy = [...requests];
+  copy[index] = next;
+  return copy;
+}
+
 async function awaitSafeText(response: Response): Promise<string> {
   try {
     return await response.text();
@@ -1659,7 +1882,7 @@ function effectivePermissionMode(
 }
 
 function isTurnActive(status: TurnStatus): boolean {
-  return status === "running" || status === "waiting-for-approval";
+  return status === "running" || status === "waiting-for-approval" || status === "waiting-for-input";
 }
 
 function workspaceSetDisplayName(

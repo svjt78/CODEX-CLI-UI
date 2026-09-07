@@ -12,6 +12,11 @@ export function numberField(record: Record<string, unknown>, key: string): numbe
   return typeof value === "number" ? value : undefined;
 }
 
+export function booleanField(record: Record<string, unknown>, key: string): boolean | undefined {
+  const value = record[key];
+  return typeof value === "boolean" ? value : undefined;
+}
+
 export function recordField(record: Record<string, unknown>, key: string): Record<string, unknown> | undefined {
   const value = record[key];
   return isRecord(value) ? value : undefined;
@@ -21,4 +26,3 @@ export function arrayField(record: Record<string, unknown>, key: string): unknow
   const value = record[key];
   return Array.isArray(value) ? value : [];
 }
-

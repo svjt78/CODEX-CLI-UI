@@ -14,6 +14,7 @@ export type TurnStatus =
   | "idle"
   | "running"
   | "waiting-for-approval"
+  | "waiting-for-input"
   | "interrupted"
   | "failed"
   | "completed";
@@ -118,6 +119,34 @@ export interface ApprovalRequestView {
   createdAt: number;
 }
 
+export interface UserInputOptionView {
+  label: string;
+  description: string;
+}
+
+export interface UserInputQuestionView {
+  id: string;
+  header: string;
+  question: string;
+  isOther: boolean;
+  isSecret: boolean;
+  options: UserInputOptionView[];
+}
+
+export interface UserInputRequestView {
+  id: string;
+  protocolRequestId: string | number;
+  threadId: string;
+  turnId: string;
+  itemId: string;
+  questions: UserInputQuestionView[];
+  autoResolutionMs?: number | undefined;
+  status: "pending" | "answered" | "dismissed";
+  createdAt: number;
+}
+
+export type UserInputAnswers = Record<string, { answers: string[] }>;
+
 export interface DiagnosticsEntry {
   id: string;
   level: "info" | "warning" | "error";
@@ -192,6 +221,12 @@ export type ControllerEvent =
   | { type: "activity_output"; id: string; delta: string }
   | { type: "approval_requested"; approval: ApprovalRequestView }
   | { type: "approval_resolved"; approvalId: string; status: ApprovalRequestView["status"] }
+  | { type: "user_input_requested"; request: UserInputRequestView }
+  | {
+      type: "user_input_resolved";
+      requestId: string;
+      status: UserInputRequestView["status"];
+    }
   | { type: "diff_updated"; diff: TurnDiff }
   | { type: "changed_files"; turnId: string; files: ChangedFile[]; unifiedDiff?: string }
   | { type: "diagnostic"; entry: DiagnosticsEntry };
@@ -222,7 +257,8 @@ export type ClientCommand =
     }
   | { type: "steer_turn"; threadId: string; turnId: string; prompt: string }
   | { type: "interrupt_turn"; threadId: string; turnId: string }
-  | { type: "approval_decision"; approvalId: string; decision: "approve" | "reject" | "cancel" };
+  | { type: "approval_decision"; approvalId: string; decision: "approve" | "reject" | "cancel" }
+  | { type: "user_input_response"; requestId: string; answers: UserInputAnswers };
 
 export interface RedactedDiagnosticReport {
   appVersion: string;

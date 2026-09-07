@@ -1,7 +1,12 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isAbsolute, relative } from "node:path";
 import { promisify } from "node:util";
-import { mapServerNotification, mapServerRequest, mapThreadHistory } from "@codex-local/protocol-adapter";
+import {
+  mapServerNotification,
+  mapServerRequest,
+  mapThreadHistory,
+  mapUserInputRequest
+} from "@codex-local/protocol-adapter";
 import {
   type ConversationHistory,
   type ChangedFile,
@@ -12,6 +17,9 @@ import {
   type ModelOption,
   type PermissionMode,
   type RunMode,
+  type TurnStatus,
+  type UserInputAnswers,
+  type UserInputRequestView,
   type WorkspaceSet
 } from "@codex-local/shared";
 import {
@@ -43,6 +51,10 @@ interface PendingApproval {
   rawParams: Record<string, unknown>;
   threadId?: string | undefined;
   turnId?: string | undefined;
+}
+
+interface PendingUserInput {
+  request: UserInputRequestView;
 }
 
 interface ActiveTurnSnapshot {
@@ -86,6 +98,13 @@ interface ModelListResult {
   nextCursor: string | null;
 }
 
+const interactiveQuestionInstructions = [
+  "Whenever you need user input to choose, clarify, or continue, use the request_user_input tool.",
+  "Offer 2-3 meaningful, mutually exclusive choices for every question and ask no more than 3 short questions per request.",
+  "Use the tool's Other option only when a custom answer is genuinely useful.",
+  "Do not ask a question only in assistant prose. If request_user_input is unavailable, explain that limitation without posing a plain-text question."
+].join(" ");
+
 export type CodexEventListener = (event: ControllerEvent) => void;
 
 export class CodexProcess {
@@ -95,6 +114,7 @@ export class CodexProcess {
   #nextRequestId = 1;
   #pending = new Map<RequestId, PendingRequest>();
   #pendingApprovals = new Map<string, PendingApproval>();
+  #pendingUserInputs = new Map<string, PendingUserInput>();
   #listeners = new Set<CodexEventListener>();
   #activeSnapshots = new Map<string, ActiveTurnSnapshot>();
   #activeTurnThreads = new Map<string, string>();
@@ -327,7 +347,9 @@ export class CodexProcess {
       type: "turn_state",
       threadId: pending.threadId,
       turnId: pending.turnId,
-      status: decision === "cancel" ? "interrupted" : "running"
+      status: decision === "cancel"
+        ? "interrupted"
+        : this.#blockingTurnStatus(pending.threadId, pending.turnId)
     });
     if (decision === "cancel" && pending.turnId) {
       this.#activeTurnThreads.delete(pending.turnId);
@@ -335,11 +357,30 @@ export class CodexProcess {
     }
   }
 
+  respondToUserInput(requestId: string, answers: UserInputAnswers): void {
+    const pending = this.#pendingUserInputs.get(requestId);
+    if (!pending) {
+      throw new Error("User input request is no longer pending.");
+    }
+    const validatedAnswers = validateUserInputAnswers(pending.request, answers);
+    this.#pendingUserInputs.delete(requestId);
+    this.#respond(pending.request.protocolRequestId, { answers: validatedAnswers });
+    this.#emit({ type: "user_input_resolved", requestId, status: "answered" });
+    this.#emit({
+      type: "turn_state",
+      threadId: pending.request.threadId,
+      turnId: pending.request.turnId,
+      status: this.#blockingTurnStatus(pending.request.threadId, pending.request.turnId)
+    });
+  }
+
   stop(): void {
     this.#loadedThreadIds.clear();
     this.#activeSnapshots.clear();
     this.#activeTurnThreads.clear();
     this.#threadApprovalContexts.clear();
+    this.#pendingApprovals.clear();
+    this.#pendingUserInputs.clear();
     if (this.#child && !this.#child.killed) {
       this.#child.kill("SIGTERM");
     }
@@ -377,6 +418,8 @@ export class CodexProcess {
       this.#loadedThreadIds.clear();
       this.#activeTurnThreads.clear();
       this.#activeSnapshots.clear();
+      this.#pendingApprovals.clear();
+      this.#pendingUserInputs.clear();
       if (this.#state !== "unavailable") {
         this.#setState(code === 0 ? "unavailable" : "crashed", message);
       }
@@ -425,6 +468,7 @@ export class CodexProcess {
       cwd: workspaceSet.primary.path,
       ...approvalSettings,
       sandbox: permissionMode,
+      developerInstructions: interactiveQuestionInstructions,
       threadSource: "appServer"
     });
     const thread = asThreadStartResult(result).thread;
@@ -450,7 +494,8 @@ export class CodexProcess {
       model: normalizeSelectedModel(selectedModel),
       cwd: workspaceSet.primary.path,
       ...approvalSettings,
-      sandbox: permissionMode
+      sandbox: permissionMode,
+      developerInstructions: interactiveQuestionInstructions
     });
     const thread = asThreadStartResult(result).thread;
     await assertThreadPrimaryWorkspace(thread, workspaceSet.primary.path);
@@ -528,6 +573,10 @@ export class CodexProcess {
       return;
     }
     if (typeof message.method === "string") {
+      if (message.method === "serverRequest/resolved") {
+        this.#handleServerRequestResolved(message);
+        return;
+      }
       this.#trackFileChangePaths(message);
       const events = mapServerNotification(message);
       for (const event of events) {
@@ -572,6 +621,32 @@ export class CodexProcess {
     if (method === "account/chatgptAuthTokens/refresh") {
       this.#setState("auth-required", "Codex authentication must be refreshed. Run `codex login` in Terminal.");
       this.#respondError(id, -32001, "Authentication refresh is not exposed to the browser.");
+      return;
+    }
+    if (method === "item/tool/requestUserInput") {
+      const request = mapUserInputRequest(message);
+      if (!request) {
+        this.#respondError(id, -32602, "Invalid multiple-choice user input request.");
+        this.#emit({
+          type: "diagnostic",
+          entry: {
+            id: secureId("user-input"),
+            level: "error",
+            message: "Codex sent an invalid user input request",
+            detail: "Questions must have unique ids and at least two unique, non-empty choices.",
+            createdAt: Date.now()
+          }
+        });
+        return;
+      }
+      this.#pendingUserInputs.set(request.id, { request });
+      this.#emit({ type: "user_input_requested", request });
+      this.#emit({
+        type: "turn_state",
+        threadId: request.threadId,
+        turnId: request.turnId,
+        status: "waiting-for-input"
+      });
       return;
     }
     const approval = mapServerRequest(message);
@@ -646,6 +721,29 @@ export class CodexProcess {
       turnId: approval.turnId,
       status: "waiting-for-approval"
     });
+  }
+
+  #handleServerRequestResolved(message: Record<string, unknown>): void {
+    const params = isRecord(message.params) ? message.params : {};
+    const requestId = String(params.requestId ?? "");
+    if (!requestId) {
+      return;
+    }
+
+    const pendingInput = this.#pendingUserInputs.get(requestId);
+    if (pendingInput) {
+      this.#pendingUserInputs.delete(requestId);
+      this.#emit({ type: "user_input_resolved", requestId, status: "dismissed" });
+      this.#emitActiveBlockingTurnState(pendingInput.request.threadId, pendingInput.request.turnId);
+      return;
+    }
+
+    const pendingApproval = this.#pendingApprovals.get(requestId);
+    if (pendingApproval) {
+      this.#pendingApprovals.delete(requestId);
+      this.#emit({ type: "approval_resolved", approvalId: requestId, status: "cancelled" });
+      this.#emitActiveBlockingTurnState(pendingApproval.threadId, pendingApproval.turnId);
+    }
   }
 
   async #maybeSnapshotCompletedTurn(events: ControllerEvent[]): Promise<void> {
@@ -796,6 +894,38 @@ export class CodexProcess {
     return effectivePermissionMode(this.#runMode, requestedMode);
   }
 
+  #blockingTurnStatus(threadId?: string, turnId?: string): TurnStatus {
+    const matchesTurn = (candidateThreadId?: string, candidateTurnId?: string) =>
+      (turnId ? candidateTurnId === turnId : threadId ? candidateThreadId === threadId : true);
+    if (
+      [...this.#pendingApprovals.values()].some((pending) =>
+        matchesTurn(pending.threadId, pending.turnId)
+      )
+    ) {
+      return "waiting-for-approval";
+    }
+    if (
+      [...this.#pendingUserInputs.values()].some((pending) =>
+        matchesTurn(pending.request.threadId, pending.request.turnId)
+      )
+    ) {
+      return "waiting-for-input";
+    }
+    return "running";
+  }
+
+  #emitActiveBlockingTurnState(threadId?: string, turnId?: string): void {
+    if (turnId && !this.#activeTurnThreads.has(turnId)) {
+      return;
+    }
+    this.#emit({
+      type: "turn_state",
+      threadId,
+      turnId,
+      status: this.#blockingTurnStatus(threadId, turnId)
+    });
+  }
+
   #sendApprovalDecision(
     pending: PendingApproval,
     decision: "approve" | "reject" | "cancel"
@@ -829,6 +959,35 @@ export class CodexProcess {
     }
     this.#respondError(pending.protocolRequestId, -32000, "Request declined by local UI.");
   }
+}
+
+function validateUserInputAnswers(
+  request: UserInputRequestView,
+  answers: UserInputAnswers
+): UserInputAnswers {
+  const questionIds = new Set(request.questions.map((question) => question.id));
+  const answerIds = Object.keys(answers);
+  if (answerIds.length !== questionIds.size || answerIds.some((id) => !questionIds.has(id))) {
+    throw new Error("Every user input question must have exactly one answer.");
+  }
+
+  const validated: UserInputAnswers = {};
+  for (const question of request.questions) {
+    const values = answers[question.id]?.answers;
+    if (!Array.isArray(values) || values.length !== 1 || typeof values[0] !== "string") {
+      throw new Error("Every user input question must have exactly one answer.");
+    }
+    const value = values[0].trim();
+    if (!value) {
+      throw new Error("User input answers cannot be empty.");
+    }
+    const isKnownOption = question.options.some((option) => option.label === value);
+    if (!isKnownOption && !question.isOther) {
+      throw new Error("A user input answer did not match an available choice.");
+    }
+    validated[question.id] = { answers: [value] };
+  }
+  return validated;
 }
 
 function sandboxPolicy(mode: PermissionMode, selectedWorkspacePaths: string[]): Record<string, unknown> {

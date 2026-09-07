@@ -514,6 +514,10 @@ async function handleClientMessage(
     }
     if (command.type === "approval_decision") {
       await codex.respondToApproval(command.approvalId, command.decision);
+      return;
+    }
+    if (command.type === "user_input_response") {
+      codex.respondToUserInput(command.requestId, command.answers);
     }
   } catch (error) {
     const message = clientErrorMessage(error);
@@ -569,6 +573,14 @@ function parseClientCommand(value: unknown): ClientCommand | null {
       type: z.literal("approval_decision"),
       approvalId: z.string().min(1),
       decision: z.enum(["approve", "reject", "cancel"])
+    }),
+    z.object({
+      type: z.literal("user_input_response"),
+      requestId: z.string().min(1).max(128),
+      answers: z.record(
+        z.string().min(1).max(128),
+        z.object({ answers: z.array(z.string().min(1).max(10_000)).length(1) })
+      )
     })
   ]);
   const result = schema.safeParse(value);

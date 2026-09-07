@@ -1,1 +1,1 @@
-export { mapServerNotification, mapServerRequest, mapThreadHistory } from "./mapper.js";
+export { mapServerNotification, mapServerRequest, mapThreadHistory, mapUserInputRequest } from "./mapper.js";

@@ -61,6 +61,18 @@ The choice is kept only in controller memory. Browser refreshes retain it, but s
 
 Keep the Terminal window open while using the app. Closing that Terminal process stops the local controller.
 
+## Interactive questions
+
+When Codex needs a choice or clarification, the conversation pauses and displays an interactive multiple-choice form instead of relying on a plain-text question. A request can contain up to three questions, and all answers are submitted together so Codex can continue the same turn.
+
+- Select one option for every question.
+- **Other** and its custom-answer field appear only when Codex explicitly allows them.
+- Secret custom answers use password inputs and are not retained or displayed after submission.
+- A suggested response window may be displayed, but the UI never chooses or submits an answer automatically.
+- Invalid requests without at least two usable choices fail closed and are reported in Diagnostics; the UI does not substitute generic choices or free text.
+
+Command, file-change, and permission approvals remain separate security decisions with their existing purpose-built controls. App-server cleanup events also dismiss stale question forms without treating them as approved actions.
+
 ## Multi-workspace conversations
 
 A conversation can use one primary workspace plus up to nine linked workspaces:
@@ -135,6 +147,8 @@ npm run test:e2e
 - Straight-through mode never auto-approves network access, command escalations, outside-workspace or protected metadata access, permission-mode expansion, or requests whose scope cannot be canonicalized and verified.
 - Super-straight-through keeps the workspace sandbox and network denial in force, never exposes `danger-full-access`, and automatically rejects local requests that would need broader permissions.
 - Codex credentials are not stored by this app or sent to the browser.
+- Structured question answers are validated against the pending request on the controller before they are returned to Codex.
+- Secret custom answers are neither persisted nor included in diagnostics.
 
 ## Troubleshooting
 
@@ -152,3 +166,4 @@ npm run test:e2e
 - Attachments, personality controls, conversation rename/archive/fork UI, and Git revert actions are deferred.
 - Diff rendering is functional but can be optimized for very large diffs.
 - app-server integration depends on the installed Codex protocol version.
+- Structured questions require an installed Codex version that supports `item/tool/requestUserInput`.

@@ -866,6 +866,156 @@ test("returns to running after an approval is approved", async ({ page }) => {
   await expect(page.locator(".status-row")).toContainText("running");
 });
 
+test("submits multiple-choice user input as one structured response", async ({ page }) => {
+  const workspace = await mkdtemp(join(tmpdir(), "clw-ui-user-input-"));
+  const canonicalWorkspace = await realpath(workspace);
+
+  await page.addInitScript(() => {
+    (window as unknown as { __lastUserInputCommand?: unknown }).__lastUserInputCommand = undefined;
+    class FakeWebSocket extends EventTarget {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+
+      readyState = FakeWebSocket.OPEN;
+
+      constructor(_url: string) {
+        super();
+        setTimeout(() => this.dispatchEvent(new Event("open")), 0);
+      }
+
+      send(data: string) {
+        const command = JSON.parse(data) as { type?: string };
+        if (command.type === "start_turn") {
+          setTimeout(() => {
+            this.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({
+                  type: "turn_state",
+                  threadId: "thread-input",
+                  turnId: "turn-input",
+                  status: "running"
+                })
+              })
+            );
+            this.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({
+                  type: "user_input_requested",
+                  request: {
+                    id: "request-input",
+                    protocolRequestId: 77,
+                    threadId: "thread-input",
+                    turnId: "turn-input",
+                    itemId: "item-input",
+                    autoResolutionMs: 60_000,
+                    status: "pending",
+                    createdAt: Date.now(),
+                    questions: [
+                      {
+                        id: "scope",
+                        header: "Scope",
+                        question: "Which scope should be used?",
+                        isOther: false,
+                        isSecret: false,
+                        options: [
+                          { label: "Focused", description: "Change only this feature." },
+                          { label: "Broad", description: "Update adjacent behavior too." }
+                        ]
+                      },
+                      {
+                        id: "credential",
+                        header: "Credential",
+                        question: "How should the credential be supplied?",
+                        isOther: true,
+                        isSecret: true,
+                        options: [
+                          { label: "Environment", description: "Read it from the process environment." },
+                          { label: "Keychain", description: "Read it from the system keychain." }
+                        ]
+                      }
+                    ]
+                  }
+                })
+              })
+            );
+          }, 50);
+        }
+        if (command.type === "user_input_response") {
+          (window as unknown as { __lastUserInputCommand?: unknown }).__lastUserInputCommand = command;
+          setTimeout(() => {
+            this.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({
+                  type: "user_input_resolved",
+                  requestId: "request-input",
+                  status: "answered"
+                })
+              })
+            );
+            this.dispatchEvent(
+              new MessageEvent("message", {
+                data: JSON.stringify({
+                  type: "turn_state",
+                  threadId: "thread-input",
+                  turnId: "turn-input",
+                  status: "running"
+                })
+              })
+            );
+          }, 20);
+        }
+      }
+
+      close() {
+        this.readyState = FakeWebSocket.CLOSED;
+        this.dispatchEvent(new CloseEvent("close"));
+      }
+    }
+
+    Object.defineProperty(window, "WebSocket", { value: FakeWebSocket });
+  });
+
+  await routeBootstrap(page);
+  await routeWorkspace(page, canonicalWorkspace);
+  await routeConversations(page);
+  await routeModels(page, []);
+
+  await page.goto("/");
+  await page.getByLabel("Workspace path").fill(canonicalWorkspace);
+  await page.getByRole("button", { name: "Use path" }).click();
+  await page.getByPlaceholder("Send instructions to Codex").fill("Ask before changing anything");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  await expect(page.locator(".turn-status-banner")).toContainText("Codex needs your input");
+  await expect(page.getByText(/Suggested response window:/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Submit answers" })).toBeDisabled();
+  await page.getByRole("group", { name: "Which scope should be used?" }).getByLabel("Focused").check();
+  await page.getByRole("group", { name: "How should the credential be supplied?" }).getByLabel("Other").check();
+  const customAnswer = page.getByLabel("Credential custom answer");
+  await expect(customAnswer).toHaveAttribute("type", "password");
+  await customAnswer.fill("temporary-secret");
+  await page.getByRole("button", { name: "Submit answers" }).click();
+
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as unknown as { __lastUserInputCommand?: unknown }).__lastUserInputCommand
+      )
+    )
+    .toEqual({
+      type: "user_input_response",
+      requestId: "request-input",
+      answers: {
+        scope: { answers: ["Focused"] },
+        credential: { answers: ["temporary-secret"] }
+      }
+    });
+  await expect(page.locator(".turn-status-banner")).toContainText("Codex is working");
+  await expect(page.getByText("temporary-secret")).toHaveCount(0);
+});
+
 test("adds a linked workspace to one conversation and sends every selected root", async ({ page }) => {
   const primary = await realpath(await mkdtemp(join(tmpdir(), "clw-ui-primary-")));
   const linked = await realpath(await mkdtemp(join(tmpdir(), "clw-ui-linked-")));

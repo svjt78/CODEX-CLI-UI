@@ -8,9 +8,11 @@ import type {
   ConversationSummary,
   ControllerEvent,
   TurnStatus,
-  TurnDiff
+  TurnDiff,
+  UserInputQuestionView,
+  UserInputRequestView
 } from "@codex-local/shared";
-import { arrayField, isRecord, numberField, recordField, stringField } from "./guards.js";
+import { arrayField, booleanField, isRecord, numberField, recordField, stringField } from "./guards.js";
 
 export function mapServerNotification(message: unknown): ControllerEvent[] {
   if (!isRecord(message)) {
@@ -40,8 +42,6 @@ export function mapServerNotification(message: unknown): ControllerEvent[] {
       return [mapPatchUpdated(params)];
     case "turn/diff/updated":
       return [mapTurnDiff(params)];
-    case "serverRequest/resolved":
-      return [mapServerRequestResolved(params)];
     case "warning":
     case "configWarning":
     case "guardianWarning":
@@ -51,6 +51,92 @@ export function mapServerNotification(message: unknown): ControllerEvent[] {
     default:
       return [];
   }
+}
+
+export function mapUserInputRequest(message: unknown): UserInputRequestView | null {
+  if (!isRecord(message) || message.method !== "item/tool/requestUserInput") {
+    return null;
+  }
+  const id = message.id;
+  const params = recordField(message, "params");
+  if ((typeof id !== "string" && typeof id !== "number") || !params) {
+    return null;
+  }
+
+  const threadId = nonemptyStringField(params, "threadId");
+  const turnId = nonemptyStringField(params, "turnId");
+  const itemId = nonemptyStringField(params, "itemId");
+  const rawQuestions = params.questions;
+  if (!threadId || !turnId || !itemId || !Array.isArray(rawQuestions) || rawQuestions.length < 1 || rawQuestions.length > 3) {
+    return null;
+  }
+
+  const questionIds = new Set<string>();
+  const questions: UserInputQuestionView[] = [];
+  for (const rawQuestion of rawQuestions) {
+    if (!isRecord(rawQuestion)) {
+      return null;
+    }
+    const questionId = nonemptyStringField(rawQuestion, "id");
+    const header = nonemptyStringField(rawQuestion, "header");
+    const question = nonemptyStringField(rawQuestion, "question");
+    const rawOptions = rawQuestion.options;
+    if (!questionId || !header || !question || questionIds.has(questionId) || !Array.isArray(rawOptions) || rawOptions.length < 2) {
+      return null;
+    }
+
+    const labels = new Set<string>();
+    const options: UserInputQuestionView["options"] = [];
+    for (const rawOption of rawOptions) {
+      if (!isRecord(rawOption)) {
+        return null;
+      }
+      const label = nonemptyStringField(rawOption, "label");
+      const description = stringField(rawOption, "description");
+      if (!label || description === undefined || labels.has(label)) {
+        return null;
+      }
+      labels.add(label);
+      options.push({ label, description: description.trim() });
+    }
+
+    if (
+      (rawQuestion.isOther !== undefined && booleanField(rawQuestion, "isOther") === undefined) ||
+      (rawQuestion.isSecret !== undefined && booleanField(rawQuestion, "isSecret") === undefined)
+    ) {
+      return null;
+    }
+    questionIds.add(questionId);
+    questions.push({
+      id: questionId,
+      header,
+      question,
+      isOther: booleanField(rawQuestion, "isOther") ?? false,
+      isSecret: booleanField(rawQuestion, "isSecret") ?? false,
+      options
+    });
+  }
+
+  const rawAutoResolutionMs = params.autoResolutionMs;
+  if (
+    rawAutoResolutionMs !== undefined &&
+    rawAutoResolutionMs !== null &&
+    (!Number.isSafeInteger(rawAutoResolutionMs as number) || (rawAutoResolutionMs as number) < 0)
+  ) {
+    return null;
+  }
+
+  return {
+    id: String(id),
+    protocolRequestId: id,
+    threadId,
+    turnId,
+    itemId,
+    questions,
+    autoResolutionMs: typeof rawAutoResolutionMs === "number" ? rawAutoResolutionMs : undefined,
+    status: "pending",
+    createdAt: Date.now()
+  };
 }
 
 export function mapServerRequest(message: unknown): ApprovalRequestView | null {
@@ -504,14 +590,6 @@ function mapTurnDiff(params: Record<string, unknown>): ControllerEvent {
   return { type: "diff_updated", diff };
 }
 
-function mapServerRequestResolved(params: Record<string, unknown>): ControllerEvent {
-  return {
-    type: "approval_resolved",
-    approvalId: String(params.requestId ?? ""),
-    status: "approved"
-  };
-}
-
 function mapDiagnostic(
   params: Record<string, unknown>,
   level: "warning" | "error",
@@ -527,6 +605,11 @@ function mapDiagnostic(
       createdAt: Date.now()
     }
   };
+}
+
+function nonemptyStringField(record: Record<string, unknown>, key: string): string | undefined {
+  const value = stringField(record, key)?.trim();
+  return value ? value : undefined;
 }
 
 function mapFileChange(change: Record<string, unknown>): ChangedFile | null {

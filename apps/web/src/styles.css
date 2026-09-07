@@ -730,6 +730,7 @@ button.danger {
 
 .activity-drawer h2,
 .approval-card h2,
+.user-input-card h2,
 .template-card h2,
 .setting-row h2 {
   margin: 0;
@@ -798,6 +799,129 @@ button.danger {
   gap: 8px;
   min-width: 220px;
   align-items: center;
+}
+
+.user-input-card {
+  max-width: none;
+  margin: 0 0 14px;
+  padding: 16px;
+  border: 2px solid var(--accent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+}
+
+.user-input-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: start;
+  margin-bottom: 16px;
+}
+
+.user-input-heading span,
+.user-input-header {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.user-input-deadline {
+  max-width: 320px;
+  color: var(--muted);
+  text-align: right;
+  line-height: 1.4;
+}
+
+.user-input-card form {
+  display: grid;
+  gap: 16px;
+}
+
+.user-input-question {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.user-input-question legend {
+  width: 100%;
+  margin-bottom: 10px;
+  padding: 0;
+  font-weight: 700;
+}
+
+.user-input-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.user-input-option {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  min-height: 64px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  cursor: pointer;
+}
+
+.user-input-option:has(input:checked) {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.user-input-option input[type="radio"] {
+  width: auto;
+  margin: 3px 0 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+
+.user-input-option span,
+.user-input-option strong,
+.user-input-option small {
+  display: block;
+}
+
+.user-input-option span {
+  min-width: 0;
+}
+
+.user-input-option small {
+  margin-top: 4px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.user-input-other {
+  display: grid;
+  gap: 8px;
+}
+
+.user-input-custom {
+  background: var(--panel);
+}
+
+.user-input-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.user-input-actions button {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 14px;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
 }
 
 .template-grid,
