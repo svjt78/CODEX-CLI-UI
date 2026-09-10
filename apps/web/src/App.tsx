@@ -69,6 +69,7 @@ interface AppState {
   modelsLoading: boolean;
   modelError: string | null;
   selectedModel: string | null;
+  interactiveAvailable: boolean;
   messages: ConversationMessage[];
   activities: ActivityItem[];
   approvals: ApprovalRequestView[];
@@ -101,6 +102,7 @@ const initialState: AppState = {
   modelsLoading: false,
   modelError: null,
   selectedModel: null,
+  interactiveAvailable: false,
   messages: [],
   activities: [],
   approvals: [],
@@ -457,6 +459,10 @@ export function App() {
   }
 
   async function loadModels() {
+    void fetch("/api/collaboration-modes", { credentials: "same-origin" })
+      .then(async (response) => response.ok ? await response.json() as { modes: string[] } : { modes: [] })
+      .then((payload) => setState((current) => ({ ...current, interactiveAvailable: payload.modes.includes("default") })))
+      .catch(() => setState((current) => ({ ...current, interactiveAvailable: false })));
     setState((current) => ({ ...current, modelsLoading: true, modelError: null }));
     try {
       const response = await fetch("/api/models", { credentials: "same-origin" });
@@ -524,6 +530,7 @@ export function App() {
   }
 
   function startTurn() {
+    if (!state.interactiveAvailable || isTurnActive(state.turnStatus) || pendingApproval || pendingUserInputRequests.length > 0) return;
     if (!state.activeWorkspace || state.prompt.trim().length === 0) {
       return;
     }
@@ -539,6 +546,7 @@ export function App() {
     }));
     const sent = sendCommand({
       type: "start_turn",
+      collaborationMode: "default",
       primaryWorkspacePath: state.activeWorkspace.path,
       linkedWorkspacePaths: state.linkedWorkspaces.map((workspace) => workspace.path),
       threadId: state.activeThreadId ?? undefined,
@@ -853,6 +861,7 @@ export function App() {
 
         {state.view === "conversation" ? (
           <ConversationView
+            interactiveAvailable={state.interactiveAvailable}
             messages={state.messages}
             activities={state.activities}
             approvals={state.approvals}
@@ -863,7 +872,7 @@ export function App() {
             turnStatus={state.turnStatus}
             historyLoad={state.historyLoad}
             canSend={
-              Boolean(state.activeWorkspace) && state.wsState === "connected" && state.historyLoad === null
+              Boolean(state.activeWorkspace) && state.wsState === "connected" && state.historyLoad === null && !isTurnActive(state.turnStatus) && state.interactiveAvailable
             }
             onPromptChange={(prompt) => setState((current) => ({ ...current, prompt }))}
             onSteerChange={(steerPrompt) => setState((current) => ({ ...current, steerPrompt }))}
@@ -992,7 +1001,7 @@ function RunModeDialog(props: {
             <span>
               <strong>Super-straight-through</strong>
               <small>
-                Suppresses local execution prompts and forces workspace-write. Network and outside-workspace access stay blocked, so some operations may fail.
+                Enables workspace-write and automatically approves verified workspace writes. Broader or unverified access asks for your approval.
               </small>
             </span>
           </button>
@@ -1010,6 +1019,7 @@ function RunModeDialog(props: {
 }
 
 function ConversationView(props: {
+  interactiveAvailable: boolean;
   messages: ConversationMessage[];
   activities: ActivityItem[];
   approvals: ApprovalRequestView[];
@@ -1039,9 +1049,11 @@ function ConversationView(props: {
     [props.messages]
   );
   const hasAssistantText = Boolean(latestAssistant?.text.trim());
+  const waitingForQuestions = props.pendingUserInputRequests.length > 0;
+  const pendingQuestionKey = JSON.stringify(props.pendingUserInputRequests.map((request) => request.id));
 
   return (
-    <div className={`conversation-layout turn-${props.turnStatus}`}>
+    <div className={`conversation-layout turn-${props.turnStatus}${waitingForQuestions ? " has-pending-questions" : ""}`}>
       <section className="answer-stage" aria-label="Codex response">
         {props.historyLoad ? (
           <div
@@ -1074,7 +1086,7 @@ function ConversationView(props: {
           </div>
         ) : null}
         <TurnStatusBanner status={props.turnStatus} hasAssistantText={hasAssistantText} />
-        {latestUser ? (
+        {latestUser && !waitingForQuestions ? (
           <article className="message message-user last-instruction">
             <div className="message-role">Instruction</div>
             <ReactMarkdown remarkPlugins={[remarkGfm]}>{latestUser.text}</ReactMarkdown>
@@ -1086,7 +1098,7 @@ function ConversationView(props: {
         {props.pendingUserInputRequests.map((request) => (
           <UserInputCard key={request.id} request={request} onSubmit={props.onUserInput} />
         ))}
-        <article className="final-response-panel message-assistant">
+        {!waitingForQuestions ? <article className="final-response-panel message-assistant">
           <div className="final-response-header">
             <div>
               <span>{finalResponseLabel(props.turnStatus, hasAssistantText)}</span>
@@ -1101,10 +1113,15 @@ function ConversationView(props: {
               <p className="muted">{emptyResponseText(props.turnStatus)}</p>
             )}
           </div>
-        </article>
+        </article> : null}
       </section>
       <section className={`composer ${props.turnStatus === "completed" ? "composer-compact" : ""}`}>
-        {isTurnActive(props.turnStatus) ? (
+        <span className="muted">Interactive questions enabled · planning and implementation</span>
+        {!props.interactiveAvailable ? <p role="alert">Interactive implementation is unavailable. Check the Codex connection and installed CLI support before sending a request.</p> : null}
+        {waitingForQuestions ? <button type="button" className="danger" onClick={props.onInterrupt}>
+          <PauseCircle aria-hidden="true" /> Stop
+        </button> : null}
+        {isTurnActive(props.turnStatus) && !waitingForQuestions ? (
           <div className="steer-row">
             <textarea
               value={props.steerPrompt}
@@ -1119,7 +1136,7 @@ function ConversationView(props: {
             </button>
           </div>
         ) : null}
-        <div className="prompt-row">
+        {!waitingForQuestions ? <div className="prompt-row">
           <textarea
             value={props.prompt}
             onChange={(event) => props.onPromptChange(event.target.value)}
@@ -1129,9 +1146,10 @@ function ConversationView(props: {
             {props.turnStatus === "running" ? <Loader2 aria-hidden="true" className="spin" /> : <Send aria-hidden="true" />}
             Send
           </button>
-        </div>
+        </div> : null}
       </section>
-      <ActivityDrawer activities={props.activities} approvals={props.approvals} turnStatus={props.turnStatus} />
+      <ActivityDrawer activities={props.activities} approvals={props.approvals} turnStatus={props.turnStatus}
+        pendingQuestionKey={pendingQuestionKey} waitingForQuestions={waitingForQuestions} />
     </div>
   );
 }
@@ -1243,6 +1261,11 @@ function UserInputCard(props: {
   request: UserInputRequestView;
   onSubmit: (request: UserInputRequestView, answers: UserInputAnswers) => boolean;
 }) {
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    headingRef.current?.focus({ preventScroll: true });
+    headingRef.current?.scrollIntoView({ block: "nearest" });
+  }, [props.request.id]);
   const [selections, setSelections] = useState<Record<string, UserInputSelection | undefined>>({});
   const [customAnswers, setCustomAnswers] = useState<Record<string, string | undefined>>({});
   const [submitting, setSubmitting] = useState(false);
@@ -1273,9 +1296,17 @@ function UserInputCard(props: {
     const answers: UserInputAnswers = {};
     for (const question of props.request.questions) {
       const selection = selections[question.id];
-      const value = selection?.kind === "option"
-        ? selection.value
-        : customAnswers[question.id]?.trim();
+      let value: string | undefined;
+      switch (selection?.kind) {
+        case "option":
+          value = selection.value;
+          break;
+        case "other":
+          value = question.isOther ? customAnswers[question.id]?.trim() : undefined;
+          break;
+        default:
+          return;
+      }
       if (!value) {
         return;
       }
@@ -1291,7 +1322,7 @@ function UserInputCard(props: {
       <div className="user-input-heading">
         <div>
           <span>Action needed</span>
-          <h2 id={`user-input-title-${props.request.id}`}>Codex needs your input</h2>
+          <h2 ref={headingRef} tabIndex={-1} id={`user-input-title-${props.request.id}`}>Codex needs your input</h2>
         </div>
         {deadline !== undefined ? (
           <small className="user-input-deadline">
@@ -1354,30 +1385,24 @@ function UserInputCard(props: {
                         <small>Enter a custom answer.</small>
                       </span>
                     </label>
-                    {selection?.kind === "other" ? (
-                      <input
-                        className="user-input-custom"
-                        type={question.isSecret ? "password" : "text"}
-                        aria-label={`${question.header} custom answer`}
-                        autoComplete="off"
-                        value={customAnswers[question.id] ?? ""}
-                        disabled={submitting}
-                        onChange={(event) => {
-                          const value = event.currentTarget.value;
-                          setCustomAnswers((current) => ({
-                            ...current,
-                            [question.id]: value
-                          }));
-                        }}
-                      />
-                    ) : null}
                   </div>
                 ) : null}
               </div>
+              {question.isOther && selection?.kind === "other" ? (
+                <CustomAnswerField
+                  id={`custom-answer-${props.request.id}-${questionIndex}`}
+                  header={question.header}
+                  secret={question.isSecret}
+                  value={customAnswers[question.id] ?? ""}
+                  disabled={submitting}
+                  onChange={(value) => setCustomAnswers((current) => ({ ...current, [question.id]: value }))}
+                />
+              ) : null}
             </fieldset>
           );
         })}
         <div className="user-input-actions">
+          {!canSubmit ? <p className="muted" role="status">Answer every question. For Other, enter your answer in the field above.</p> : null}
           <button type="submit" disabled={!canSubmit || submitting}>
             {submitting ? <Loader2 aria-hidden="true" className="spin" /> : <Check aria-hidden="true" />}
             {submitting ? "Submitting…" : "Submit answers"}
@@ -1386,6 +1411,42 @@ function UserInputCard(props: {
       </form>
     </article>
   );
+}
+
+function CustomAnswerField(props: {
+  id: string;
+  header: string;
+  secret: boolean;
+  value: string;
+  disabled: boolean;
+  onChange: (value: string) => void;
+}) {
+  const fieldRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    fieldRef.current?.focus({ preventScroll: true });
+    fieldRef.current?.scrollIntoView({ block: "nearest" });
+  }, []);
+  const attributes = {
+    id: props.id,
+    className: "user-input-custom",
+    "aria-label": `${props.header} custom answer`,
+    "aria-describedby": `${props.id}-help`,
+    autoComplete: "off",
+    placeholder: props.secret ? "Enter your private answer" : "Describe your answer in your own words…",
+    value: props.value,
+    disabled: props.disabled
+  };
+  return <div className="custom-answer-field">
+    <label htmlFor={props.id}>Your answer</label>
+    {props.secret ? (
+      <input {...attributes} type="password" ref={(node) => { fieldRef.current = node; }}
+        onChange={(event) => props.onChange(event.currentTarget.value)} />
+    ) : (
+      <textarea {...attributes} rows={4} ref={(node) => { fieldRef.current = node; }}
+        onChange={(event) => props.onChange(event.currentTarget.value)} />
+    )}
+    <small id={`${props.id}-help`} className="muted">Enter a non-empty answer here, then complete any remaining questions to submit.</small>
+  </div>;
 }
 
 function formatRemainingTime(milliseconds: number): string {
@@ -1402,8 +1463,13 @@ function ApprovalCard(props: {
   approval: ApprovalRequestView;
   onDecision: (approval: ApprovalRequestView, decision: "approve" | "reject" | "cancel") => void;
 }) {
+  const cardRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    cardRef.current?.focus({ preventScroll: true });
+    cardRef.current?.scrollIntoView({ block: "nearest" });
+  }, [props.approval.id]);
   return (
-    <article className="approval-card">
+    <article ref={cardRef} className="approval-card" tabIndex={-1} aria-label="Approval required">
       <div>
         <h2>{props.approval.title}</h2>
         <p>{props.approval.action}</p>
@@ -1424,7 +1490,11 @@ function ApprovalCard(props: {
   );
 }
 
-function ActivityDrawer(props: { activities: ActivityItem[]; approvals: ApprovalRequestView[]; turnStatus: TurnStatus }) {
+function ActivityDrawer(props: { activities: ActivityItem[]; approvals: ApprovalRequestView[]; turnStatus: TurnStatus; pendingQuestionKey: string; waitingForQuestions: boolean }) {
+  const drawerRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (drawerRef.current) drawerRef.current.open = !props.waitingForQuestions && isTurnActive(props.turnStatus);
+  }, [props.turnStatus, props.pendingQuestionKey, props.waitingForQuestions]);
   const visibleItems = useMemo(
     () => props.activities.filter((item) => !isReasoningActivity(item)).slice(-30).reverse(),
     [props.activities]
@@ -1437,7 +1507,7 @@ function ActivityDrawer(props: { activities: ActivityItem[]; approvals: Approval
     ? `${runningCount} active step${runningCount === 1 ? "" : "s"}`
     : `${props.activities.length + props.approvals.length} recorded step${props.activities.length + props.approvals.length === 1 ? "" : "s"}`;
   return (
-    <details className="activity-drawer" open={isTurnActive(props.turnStatus)}>
+    <details ref={drawerRef} className="activity-drawer">
       <summary className="activity-summary">
         <div>
           <h2>Activity</h2>

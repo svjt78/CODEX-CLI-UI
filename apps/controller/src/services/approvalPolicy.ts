@@ -15,9 +15,9 @@ interface ApprovalProtocolSettings {
 
 export function approvalProtocolSettings(_runMode: RunMode): ApprovalProtocolSettings {
   // The reviewer intentionally remains the user in every mode. Codex auto-review
-  // is global and could approve the network or outside-workspace exceptions that
-  // the local modes promise will never grant. Super-straight-through suppression
-  // is handled by the controller so the app-server protocol remains non-experimental.
+  // is global and could approve network or outside-workspace exceptions without
+  // consent. The controller approves only verified workspace-scoped requests;
+  // broader or unverified requests are presented to the user.
   return {
     approvalPolicy: "on-request",
     approvalsReviewer: "user"
@@ -66,11 +66,15 @@ export async function classifyStraightThroughApproval(
     if (!fileChangePaths || fileChangePaths.length === 0) {
       return requireUser("The requested file changes could not be correlated with verified paths.");
     }
+    if (params.grantRoot != null && (typeof params.grantRoot !== "string" || !params.grantRoot.trim())) {
+      return requireUser("The requested file-write root was malformed.");
+    }
     const grantRoot = stringValue(params.grantRoot);
     if (grantRoot && !(await isProspectivePathInsideWorkspaces(selectedWorkspacePaths, grantRoot))) {
       return requireUser("The requested file-write root is outside the selected workspaces or could not be verified.");
     }
     for (const path of fileChangePaths) {
+      if (!path.trim()) return requireUser("A file change target was empty.");
       if (!(await isProspectivePathInsideWorkspaces(selectedWorkspacePaths, path))) {
         return requireUser(`File change target ${path} is outside the selected workspaces or could not be verified.`);
       }

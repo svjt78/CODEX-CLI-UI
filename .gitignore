@@ -9,6 +9,6 @@ test-results/
 !.env.example
 *.log
 *.tsbuildinfo
-AGENTS.md
+.ipynb_checkpoints/
 CLAUDE.md
 .claude/

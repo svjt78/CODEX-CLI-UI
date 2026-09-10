@@ -5,6 +5,16 @@ import { describe, expect, it } from "vitest";
 import { StateStore } from "./stateStore.js";
 
 describe("thread workspace-set persistence", () => {
+  it("migrates saved Plan and legacy conversations to the single implementation workflow", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "clw-modes-"));
+    const store = new StateStore(dataDir);
+    await store.setThreadCollaborationMode("planning", "plan");
+    await store.setThreadCollaborationMode("implementing", "default");
+    const reloaded = new StateStore(dataDir);
+    await expect(reloaded.getThreadCollaborationMode("planning")).resolves.toBe("default");
+    await expect(reloaded.getThreadCollaborationMode("implementing")).resolves.toBe("default");
+    await expect(reloaded.getThreadCollaborationMode("legacy")).resolves.toBe("default");
+  });
   it("persists linked roots and prevents changing the primary root", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "clw-state-"));
     const primary = { path: "/tmp/primary", displayName: "primary", isGitRepository: true };

@@ -1,4 +1,5 @@
 export type PermissionMode = "read-only" | "workspace-write";
+export type CollaborationMode = "default" | "plan";
 
 export type RunMode = "approval-driven" | "straight-through" | "super-straight-through";
 
@@ -53,6 +54,7 @@ export interface ConversationMessage {
 }
 
 export interface ConversationHistory {
+  collaborationMode?: CollaborationMode;
   threadId: string;
   turnId?: string | undefined;
   turnStatus: TurnStatus;
@@ -234,6 +236,7 @@ export type ControllerEvent =
 export type ClientCommand =
   | {
       type: "start_turn";
+      collaborationMode?: CollaborationMode | undefined;
       primaryWorkspacePath: string;
       linkedWorkspacePaths: string[];
       threadId?: string | undefined;

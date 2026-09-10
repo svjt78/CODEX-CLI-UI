@@ -15,7 +15,7 @@ export default defineConfig({
   },
   webServer: {
     command:
-      `CODEX_LOCAL_WORKSPACE_PORT=${port} CODEX_LOCAL_WORKSPACE_DATA_DIR=/tmp/codex-local-workspace-e2e npm run start -w apps/controller`,
+      `CODEX_LOCAL_WORKSPACE_PORT=${port} CODEX_LOCAL_WORKSPACE_DATA_DIR=/tmp/codex-local-workspace-e2e-${port} npm run start -w apps/controller`,
     url: `${baseURL}/api/health`,
     reuseExistingServer: !process.env.CI && !process.env.CODEX_LOCAL_WORKSPACE_E2E_PORT,
     timeout: 20_000

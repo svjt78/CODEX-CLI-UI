@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
   AppPreferences,
+  CollaborationMode,
   DiagnosticsEntry,
   PromptTemplate,
   WorkspaceInfo,
@@ -17,6 +18,7 @@ interface StoredState {
   diagnostics: DiagnosticsEntry[];
   drafts: Record<string, string>;
   threadWorkspaceSets: Record<string, WorkspaceSet>;
+  threadCollaborationModes: Record<string, CollaborationMode>;
 }
 
 type PreferencesPatch = {
@@ -53,7 +55,8 @@ export class StateStore {
         templates: mergeTemplates(Array.isArray(parsed.templates) ? parsed.templates : []),
         diagnostics: Array.isArray(parsed.diagnostics) ? parsed.diagnostics.slice(-100) : [],
         drafts: parsed.drafts && typeof parsed.drafts === "object" ? parsed.drafts : {},
-        threadWorkspaceSets: parseThreadWorkspaceSets(parsed.threadWorkspaceSets)
+        threadWorkspaceSets: parseThreadWorkspaceSets(parsed.threadWorkspaceSets),
+        threadCollaborationModes: Object.fromEntries(Object.entries(parsed.threadCollaborationModes ?? {}).filter(([, mode]) => mode === "default" || mode === "plan"))
       };
     } catch {
       this.#state = {
@@ -62,7 +65,8 @@ export class StateStore {
         templates: starterTemplates,
         diagnostics: [],
         drafts: {},
-        threadWorkspaceSets: {}
+        threadWorkspaceSets: {},
+        threadCollaborationModes: {}
       };
     }
 
@@ -101,6 +105,17 @@ export class StateStore {
   async getThreadWorkspaceSet(threadId: string): Promise<WorkspaceSet | null> {
     const state = await this.load();
     return state.threadWorkspaceSets[threadId] ?? null;
+  }
+
+  async getThreadCollaborationMode(threadId: string): Promise<CollaborationMode> {
+    // Ignore legacy per-thread mode choices: this app now has one workflow.
+    void threadId;
+    return "default";
+  }
+
+  async setThreadCollaborationMode(threadId: string, mode: CollaborationMode): Promise<void> {
+    (await this.load()).threadCollaborationModes[threadId] = mode;
+    await this.save();
   }
 
   async setThreadWorkspaceSet(threadId: string, workspaceSet: WorkspaceSet): Promise<void> {

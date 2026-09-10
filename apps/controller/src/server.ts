@@ -208,6 +208,16 @@ export async function createControllerServer(options: ControllerServerOptions) {
     }
   });
 
+  app.get("/api/collaboration-modes", async (_req, res, next) => {
+    try {
+      res.json({ modes: await codex.listCollaborationModes() });
+    } catch (error) { next(error); }
+  });
+
+  app.put("/api/conversations/:threadId/collaboration-mode", (_req, res) => {
+    res.status(410).json({ error: "Mode switching has been removed. Refresh to use the interactive planning and implementation workflow." });
+  });
+
   app.get("/api/models", async (_req, res, next) => {
     try {
       res.json({ models: await codex.listModels() });
@@ -442,9 +452,11 @@ async function handleClientMessage(
         threadId: command.threadId,
         prompt: command.prompt,
         permissionMode: command.permissionMode,
-        selectedModel: command.selectedModel
+        selectedModel: command.selectedModel,
+        collaborationMode: "default"
       });
       await stateStore.setThreadWorkspaceSet(result.threadId, workspaceSet);
+      await stateStore.setThreadCollaborationMode(result.threadId, "default");
       send(ws, {
         type: "turn_state",
         threadId: result.threadId,
@@ -466,7 +478,7 @@ async function handleClientMessage(
       );
       send(ws, {
         type: "conversation_loaded",
-        history: { ...history, workspaceSet }
+        history: { ...history, workspaceSet, collaborationMode: await stateStore.getThreadCollaborationMode(command.threadId) }
       });
       await stateStore.setThreadWorkspaceSet(command.threadId, workspaceSet);
       return;
@@ -486,7 +498,7 @@ async function handleClientMessage(
         send(ws, {
           type: "history_loaded",
           requestId: command.requestId,
-          history: { ...history, workspaceSet }
+          history: { ...history, workspaceSet, collaborationMode: await stateStore.getThreadCollaborationMode(command.threadId) }
         });
       } catch (error) {
         send(ws, {
@@ -533,10 +545,11 @@ async function handleClientMessage(
   }
 }
 
-function parseClientCommand(value: unknown): ClientCommand | null {
+export function parseClientCommand(value: unknown): ClientCommand | null {
   const schema = z.discriminatedUnion("type", [
     z.object({
       type: z.literal("start_turn"),
+      collaborationMode: z.enum(["default", "plan"]).optional(),
       primaryWorkspacePath: z.string().min(1),
       linkedWorkspacePaths: z.array(z.string().min(1)).max(9),
       threadId: z.string().optional(),

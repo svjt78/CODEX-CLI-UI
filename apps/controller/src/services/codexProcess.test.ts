@@ -14,6 +14,75 @@ afterEach(() => {
 });
 
 describe("CodexProcess stored conversation handling", () => {
+  it.each(["verified", "outside", "wrong-thread", "wrong-turn", "malformed", "move-outside", "command", "completed", "cancel"])(
+    "Super-straight-through safely routes %s approvals", async (scenario) => {
+      const workspace = await mkdtemp(join(tmpdir(), "clw-approval-"));
+      const scope = { threadId: "thread-new", turnId: "turn-next" };
+      const item = { type: "fileChange", id: "patch-1", changes: [{
+        path: scenario === "outside" ? "/outside/document.md" : join(workspace, "nested/document.md"),
+        kind: scenario === "move-outside" ? { type: "update", move_path: "/outside/moved.md" } : { type: "add" }
+      }] };
+      const eventsToSend: unknown[] = [{ method: "item/started", params: {
+        ...scope, threadId: scenario === "wrong-thread" ? "other-thread" : scope.threadId,
+        turnId: scenario === "wrong-turn" ? "other-turn" : scope.turnId, item
+      } }];
+      if (scenario === "malformed") eventsToSend.push({ method: "item/started", params: { ...scope, item: { ...item, changes: [null] } } });
+      if (scenario === "completed" || scenario === "cancel") eventsToSend.push({ method: "item/completed", params: { ...scope, item } });
+      eventsToSend.push({ id: 901, method: scenario === "command" ? "item/commandExecution/requestApproval" : "item/fileChange/requestApproval",
+        params: { ...scope, itemId: item.id, reason: "Write document", command: "document-tool" } });
+      const fake = await createFakeCodex(workspace, false, false, true, eventsToSend);
+      const codex = track(new CodexProcess(fake.command));
+      const events: ControllerEvent[] = [];
+      codex.subscribe((event) => events.push(event));
+      codex.setRunMode("super-straight-through");
+      await codex.startTurn({ workspaceSet: { primary: { path: workspace, displayName: "test", isGitRepository: false }, linked: [] }, prompt: "Write", permissionMode: "workspace-write" });
+      if (scenario === "verified") {
+        await waitFor(async () => (await fake.requests()).some((request) => request.id === 901));
+        expect((await fake.requests()).find((request) => request.id === 901)?.result).toEqual({ decision: "accept" });
+        expect(events.some((event) => event.type === "approval_requested")).toBe(false);
+      } else {
+        await waitFor(() => events.some((event) => event.type === "approval_requested"));
+        expect((await fake.requests()).some((request) => request.id === 901)).toBe(false);
+        const pending = events.find((event) => event.type === "approval_requested");
+        if (pending?.type !== "approval_requested") throw new Error("Missing approval");
+        expect(pending.approval.title).toBe("Explicit approval required");
+        const decision = scenario === "command" ? "approve" : scenario === "cancel" ? "cancel" : "reject";
+        await codex.respondToApproval(pending.approval.id, decision);
+        await waitFor(async () => (await fake.requests()).some((request) => request.id === 901));
+        expect((await fake.requests()).find((request) => request.id === 901)?.result).toEqual({ decision: decision === "approve" ? "accept" : decision === "cancel" ? "cancel" : "decline" });
+      }
+    }
+  );
+  it.each([undefined, "thread-history"])("enforces the interactive implementation workflow on new and resumed turns (%s)", async (threadId) => {
+    const workspace = await mkdtemp(join(tmpdir(), "clw-plan-"));
+    const fake = await createFakeCodex(workspace);
+    const codex = track(new CodexProcess(fake.command));
+    codex.setRunMode("approval-driven");
+    const input = { threadId, workspaceSet: { primary: { path: workspace, displayName: "test", isGitRepository: false }, linked: [] }, prompt: "Plan", permissionMode: "read-only" as const, collaborationMode: "plan" as const, selectedModel: "chosen-model" };
+    const result = await codex.startTurn(input);
+    const requests = await fake.requests();
+    expect(requests.find((request) => request.method === "initialize")?.params).toMatchObject({ capabilities: { experimentalApi: true } });
+    expect(requests.find((request) => request.method === "turn/start")?.params).toMatchObject({
+      collaborationMode: { mode: "default", settings: { model: "chosen-model", reasoning_effort: "high", developer_instructions: null } },
+      sandboxPolicy: { type: "readOnly" }
+    });
+    await expect(codex.startTurn({ ...input, threadId: result.threadId, collaborationMode: "default" })).rejects.toThrow("active turn");
+    await codex.interruptTurn(result.threadId, result.turnId);
+    await codex.startTurn({ ...input, threadId: result.threadId, collaborationMode: "default", selectedModel: null });
+    const turns = (await fake.requests()).filter((request) => request.method === "turn/start");
+    expect(turns[1]?.params).toMatchObject({ collaborationMode: {
+      mode: "default", settings: { model: "chosen-model", reasoning_effort: "high", developer_instructions: null }
+    } });
+  });
+
+  it("rejects a turn when the installed server does not offer the workflow", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "clw-no-plan-"));
+    const fake = await createFakeCodex(workspace, false, false, false);
+    const codex = track(new CodexProcess(fake.command));
+    codex.setRunMode("approval-driven");
+    await expect(codex.startTurn({ workspaceSet: { primary: { path: workspace, displayName: "test", isGitRepository: false }, linked: [] }, prompt: "Plan", permissionMode: "read-only", collaborationMode: "plan" })).rejects.toThrow("unavailable");
+    expect((await fake.requests()).some((request) => request.method === "turn/start")).toBe(false);
+  });
   it("reads full history without resuming the thread", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "clw-history-read-"));
     const fake = await createFakeCodex(workspace);
@@ -209,7 +278,9 @@ function track(codex: CodexProcess): CodexProcess {
 async function createFakeCodex(
   threadWorkspace: string,
   emitUserInput = false,
-  resolveUserInput = false
+  resolveUserInput = false,
+  supportsPlan = true,
+  serverEvents: unknown[] = []
 ): Promise<{
   command: string;
   requests: () => Promise<Array<{
@@ -238,6 +309,10 @@ if (process.argv.includes("--version")) {
 }
 
 const reader = createInterface({ input: process.stdin });
+if (!process.argv.includes("--enable") || !process.argv.includes("default_mode_request_user_input")) {
+  process.stderr.write("Missing interactive implementation feature flag");
+  process.exit(1);
+}
 reader.on("line", (line) => {
   const request = JSON.parse(line);
   appendFileSync(logPath, JSON.stringify(request) + "\\n");
@@ -245,8 +320,12 @@ reader.on("line", (line) => {
     return;
   }
   let result = {};
+  if (request.method === "collaborationMode/list") {
+    result = { data: ${supportsPlan ? '[{ mode: "plan" }, { mode: "default" }]' : '[]'} };
+  }
   if (request.method === "thread/read" || request.method === "thread/resume") {
     result = {
+      model: "effective-model", reasoningEffort: "high",
       thread: {
         id: request.params.threadId,
         cwd: threadWorkspace,
@@ -263,11 +342,14 @@ reader.on("line", (line) => {
       }
     };
   } else if (request.method === "thread/start") {
-    result = { thread: { id: "thread-new", cwd: threadWorkspace, turns: [] } };
+    result = { model: "effective-model", reasoningEffort: "high", thread: { id: "thread-new", cwd: threadWorkspace, turns: [] } };
   } else if (request.method === "turn/start") {
     result = { turn: { id: "turn-next" } };
   }
   process.stdout.write(JSON.stringify({ id: request.id, result }) + "\\n");
+  if (request.method === "turn/start") {
+    for (const event of ${JSON.stringify(serverEvents)}) process.stdout.write(JSON.stringify(event) + "\\n");
+  }
   if (request.method === "turn/start" && emitUserInput) {
     process.stdout.write(JSON.stringify({
       id: 900,

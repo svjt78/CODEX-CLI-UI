@@ -3,12 +3,14 @@ import { isAbsolute, relative } from "node:path";
 import { promisify } from "node:util";
 import {
   mapServerNotification,
+  mapCollaborationMode,
   mapServerRequest,
   mapThreadHistory,
   mapUserInputRequest
 } from "@codex-local/protocol-adapter";
 import {
   type ConversationHistory,
+  type CollaborationMode,
   type ChangedFile,
   encodeJsonl,
   JsonlBuffer,
@@ -26,11 +28,11 @@ import {
   approvalProtocolSettings,
   classifyStraightThroughApproval,
   effectivePermissionMode,
-  isLocalExecutionApprovalMethod
 } from "./approvalPolicy.js";
 import { captureWorkspaceSnapshot, diffSnapshots, type WorkspaceSnapshot } from "./snapshot.js";
 import { canonicalDirectory } from "./workspace.js";
 import { secureId } from "../util/ids.js";
+import type { ReasoningEffort } from "@codex-local/protocol-generated/ReasoningEffort";
 
 const execFileAsync = promisify(execFile);
 
@@ -68,6 +70,8 @@ interface ThreadApprovalContext {
 }
 
 interface ThreadStartResult {
+  model?: string;
+  reasoningEffort?: ReasoningEffort | null;
   thread: {
     id: string;
     cwd: string;
@@ -99,7 +103,8 @@ interface ModelListResult {
 }
 
 const interactiveQuestionInstructions = [
-  "Whenever you need user input to choose, clarify, or continue, use the request_user_input tool.",
+  "Whenever you need user input to choose, clarify, or continue, use the request_user_input tool. This app enables it during implementation as well as planning.",
+  "Wait for the user's answers before dependent work. Never claim that questions were submitted if the tool failed or was unavailable.",
   "Offer 2-3 meaningful, mutually exclusive choices for every question and ask no more than 3 short questions per request.",
   "Use the tool's Other option only when a custom answer is genuinely useful.",
   "Do not ask a question only in assistant prose. If request_user_input is unavailable, explain that limitation without posing a plain-text question."
@@ -108,6 +113,23 @@ const interactiveQuestionInstructions = [
 export type CodexEventListener = (event: ControllerEvent) => void;
 
 export class CodexProcess {
+  #collaborationModes: CollaborationMode[] | null = null;
+  #threadModels = new Map<string, { model: string; effort: ReasoningEffort | null }>();
+
+  async listCollaborationModes(): Promise<CollaborationMode[]> {
+    await this.ensureStarted();
+    if (this.#collaborationModes) return this.#collaborationModes;
+    try {
+      const result = await this.#request("collaborationMode/list", {}, 10_000);
+      if (!isRecord(result) || !Array.isArray(result.data)) return [];
+      this.#collaborationModes = [...new Set(result.data.flatMap((entry: unknown) =>
+        isRecord(entry) && (entry.mode === "plan" || entry.mode === "default") ? [entry.mode] : []
+      ))] as CollaborationMode[];
+      return this.#collaborationModes;
+    } catch {
+      return [];
+    }
+  }
   readonly #command: string;
   #child: ChildProcessWithoutNullStreams | null = null;
   #jsonl = new JsonlBuffer();
@@ -263,8 +285,17 @@ export class CodexProcess {
     prompt: string;
     permissionMode: PermissionMode;
     selectedModel?: string | null | undefined;
+    collaborationMode?: CollaborationMode | undefined;
   }): Promise<{ threadId: string; turnId: string }> {
     await this.ensureStarted();
+    if (input.threadId && this.hasActiveTurn(input.threadId)) {
+      throw new Error("Wait for the active turn to finish before starting another turn.");
+    }
+    const mode = "default";
+    const supportedModes = await this.listCollaborationModes();
+    if (!supportedModes.includes("default")) {
+      throw new Error("Interactive implementation is unavailable in this Codex installation.");
+    }
     const approvalSettings = this.#approvalSettings();
     const effectiveMode = this.#effectivePermissionMode(input.permissionMode);
     let threadId = input.threadId;
@@ -283,6 +314,9 @@ export class CodexProcess {
       }
     }
     threadId ??= await this.#startThread(input.workspaceSet, effectiveMode, input.selectedModel);
+    const settings = this.#threadModels.get(threadId);
+    const model = normalizeSelectedModel(input.selectedModel) ?? settings?.model;
+    const collaboration = mapCollaborationMode(mode, model ?? "", settings?.effort ?? null);
     this.#threadApprovalContexts.set(threadId, {
       workspacePaths: workspacePaths(input.workspaceSet),
       permissionMode: effectiveMode
@@ -295,11 +329,15 @@ export class CodexProcess {
       clientUserMessageId: secureId("user_msg"),
       input: [{ type: "text", text: input.prompt, text_elements: [] }],
       model: normalizeSelectedModel(input.selectedModel),
+      ...(collaboration ? { collaborationMode: collaboration } : {}),
       cwd: input.workspaceSet.primary.path,
       ...approvalSettings,
       sandboxPolicy: sandboxPolicy(effectiveMode, workspacePaths(input.workspaceSet))
     });
     const turnId = asTurnStartResult(result).turn.id;
+    if (collaboration) this.#threadModels.set(threadId, {
+      model: collaboration.settings.model, effort: collaboration.settings.reasoning_effort
+    });
     this.#activeSnapshots.set(turnId, {
       workspaceSet: input.workspaceSet,
       snapshots: before
@@ -309,7 +347,9 @@ export class CodexProcess {
   }
 
   hasActiveTurn(threadId: string): boolean {
-    return [...this.#activeTurnThreads.values()].some((activeThreadId) => activeThreadId === threadId);
+    return [...this.#activeTurnThreads.values()].some((activeThreadId) => activeThreadId === threadId) ||
+      [...this.#pendingUserInputs.values()].some(({ request }) => request.threadId === threadId) ||
+      [...this.#pendingApprovals.values()].some((request) => request.threadId === threadId);
   }
 
   async steerTurn(threadId: string, turnId: string, prompt: string): Promise<void> {
@@ -379,6 +419,7 @@ export class CodexProcess {
     this.#activeSnapshots.clear();
     this.#activeTurnThreads.clear();
     this.#threadApprovalContexts.clear();
+    this.#fileChangePaths.clear();
     this.#pendingApprovals.clear();
     this.#pendingUserInputs.clear();
     if (this.#child && !this.#child.killed) {
@@ -387,11 +428,13 @@ export class CodexProcess {
   }
 
   async #start(): Promise<void> {
+    this.#collaborationModes = null;
+    this.#threadModels.clear();
     await this.detectVersion();
     this.#setState("starting");
     this.#jsonl = new JsonlBuffer();
     this.#loadedThreadIds.clear();
-    this.#child = spawn(this.#command, ["app-server", "--stdio"], {
+    this.#child = spawn(this.#command, ["app-server", "--stdio", "--enable", "default_mode_request_user_input"], {
       stdio: ["pipe", "pipe", "pipe"],
       shell: false
     });
@@ -418,6 +461,8 @@ export class CodexProcess {
       this.#loadedThreadIds.clear();
       this.#activeTurnThreads.clear();
       this.#activeSnapshots.clear();
+      this.#fileChangePaths.clear();
+      this.#threadApprovalContexts.clear();
       this.#pendingApprovals.clear();
       this.#pendingUserInputs.clear();
       if (this.#state !== "unavailable") {
@@ -437,7 +482,7 @@ export class CodexProcess {
             version: "0.1.0"
           },
           capabilities: {
-            experimentalApi: false,
+            experimentalApi: true,
             requestAttestation: false,
             optOutNotificationMethods: []
           }
@@ -472,6 +517,7 @@ export class CodexProcess {
       threadSource: "appServer"
     });
     const thread = asThreadStartResult(result).thread;
+    this.#rememberThreadSettings(result, thread.id);
     await assertThreadPrimaryWorkspace(thread, workspaceSet.primary.path);
     const threadId = thread.id;
     this.#loadedThreadIds.add(threadId);
@@ -498,6 +544,7 @@ export class CodexProcess {
       developerInstructions: interactiveQuestionInstructions
     });
     const thread = asThreadStartResult(result).thread;
+    this.#rememberThreadSettings(result, thread.id);
     await assertThreadPrimaryWorkspace(thread, workspaceSet.primary.path);
     this.#loadedThreadIds.add(thread.id);
     this.#threadApprovalContexts.set(thread.id, {
@@ -505,6 +552,13 @@ export class CodexProcess {
       permissionMode
     });
     return thread;
+  }
+
+  #rememberThreadSettings(result: unknown, threadId: string): void {
+    const response = asThreadStartResult(result);
+    if (response.model) this.#threadModels.set(threadId, {
+      model: response.model, effort: response.reasoningEffort ?? null
+    });
   }
 
   #request(method: string, params: unknown, timeoutMs = 120_000): Promise<unknown> {
@@ -573,6 +627,15 @@ export class CodexProcess {
       return;
     }
     if (typeof message.method === "string") {
+      if (message.method === "thread/settings/updated" && isRecord(message.params)) {
+        const { threadId, threadSettings } = message.params;
+        if (typeof threadId === "string" && isRecord(threadSettings) && typeof threadSettings.model === "string") {
+          this.#threadModels.set(threadId, {
+            model: threadSettings.model,
+            effort: typeof threadSettings.effort === "string" ? threadSettings.effort : null
+          });
+        }
+      }
       if (message.method === "serverRequest/resolved") {
         this.#handleServerRequestResolved(message);
         return;
@@ -586,6 +649,10 @@ export class CodexProcess {
           ["completed", "failed", "interrupted"].includes(event.status)
         ) {
           this.#activeTurnThreads.delete(event.turnId);
+          for (const key of this.#fileChangePaths.keys()) {
+            const [threadId, turnId] = JSON.parse(key) as string[];
+            if (threadId === event.threadId && turnId === event.turnId) this.#fileChangePaths.delete(key);
+          }
         }
       }
       for (const event of this.#attachWorkspacePaths(events)) {
@@ -664,26 +731,7 @@ export class CodexProcess {
       turnId: approval.turnId
     };
 
-    if (
-      this.#runMode === "super-straight-through" &&
-      isLocalExecutionApprovalMethod(method)
-    ) {
-      this.#sendApprovalDecision(pending, "reject");
-      this.#emit({
-        type: "activity",
-        item: {
-          id: `super-straight-through-rejection-${approval.id}`,
-          kind: "approval",
-          title: "Super-straight-through blocked an escalation",
-          status: "rejected",
-          detail: "The request could not run inside the selected workspace with network access disabled.",
-          completedAt: Date.now()
-        }
-      });
-      return;
-    }
-
-    if (this.#runMode === "straight-through") {
+    if (this.#runMode === "straight-through" || this.#runMode === "super-straight-through") {
       const context = approval.threadId
         ? this.#threadApprovalContexts.get(approval.threadId)
         : undefined;
@@ -692,7 +740,7 @@ export class CodexProcess {
         rawParams,
         context?.workspacePaths,
         context?.permissionMode,
-        approval.itemId ? this.#fileChangePaths.get(approval.itemId) : undefined
+        this.#fileChangePaths.get(JSON.stringify([approval.threadId, approval.turnId, approval.itemId]))
       );
       if (routing.action === "auto-approve") {
         this.#sendApprovalDecision(pending, "approve");
@@ -701,7 +749,7 @@ export class CodexProcess {
           item: {
             id: `auto-approval-${approval.id}`,
             kind: "approval",
-            title: "Straight-through approval",
+            title: this.#runMode === "super-straight-through" ? "Super-straight-through approval" : "Straight-through approval",
             status: "completed",
             detail: routing.detail,
             completedAt: Date.now()
@@ -851,16 +899,22 @@ export class CodexProcess {
     if (!item || item.type !== "fileChange" || typeof item.id !== "string") {
       return;
     }
-    if (method === "item/completed") {
-      this.#fileChangePaths.delete(item.id);
+    if (typeof params.threadId !== "string" || !params.threadId ||
+        typeof params.turnId !== "string" || !params.turnId || !item.id) {
       return;
     }
+    const key = JSON.stringify([params.threadId, params.turnId, item.id]);
+    if (method === "item/completed") {
+      this.#fileChangePaths.delete(key);
+      return;
+    }
+    if (method === "item/started") this.#fileChangePaths.delete(key);
     if (method !== "item/started" || !Array.isArray(item.changes)) {
       return;
     }
     const paths: string[] = [];
     for (const change of item.changes) {
-      if (!isRecord(change) || typeof change.path !== "string" || !isRecord(change.kind)) {
+      if (!isRecord(change) || typeof change.path !== "string" || !change.path.trim() || !isRecord(change.kind)) {
         return;
       }
       const kind = change.kind;
@@ -869,14 +923,14 @@ export class CodexProcess {
       }
       paths.push(change.path);
       if (kind.type === "update" && kind.move_path !== null && kind.move_path !== undefined) {
-        if (typeof kind.move_path !== "string") {
+        if (typeof kind.move_path !== "string" || !kind.move_path.trim()) {
           return;
         }
         paths.push(kind.move_path);
       }
     }
     if (paths.length > 0) {
-      this.#fileChangePaths.set(item.id, paths);
+      this.#fileChangePaths.set(key, paths);
     }
   }
 

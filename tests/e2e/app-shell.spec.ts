@@ -87,7 +87,7 @@ test("requires a launch-scoped run mode before connecting", async ({ page }) => 
   await expect(dialog.getByRole("button", { name: /Approval driven/ })).toBeVisible();
   await expect(dialog.getByRole("button", { name: /^Straight-through/ })).toBeVisible();
   await expect(dialog.getByRole("button", { name: /Super-straight-through/ })).toContainText(
-    "Network and outside-workspace access stay blocked"
+    "Broader or unverified access asks for your approval"
   );
   await expect(page.getByLabel("Workspace path")).toBeVisible();
   await dialog.getByRole("button", { name: /Super-straight-through/ }).click();
@@ -393,6 +393,7 @@ test("does not duplicate a prompt when Codex echoes the user message", async ({ 
   const workspace = await mkdtemp(join(tmpdir(), "clw-ui-dedupe-"));
   const canonicalWorkspace = await realpath(workspace);
   const prompt = "Summarize the deck";
+  await routeModels(page, []);
 
   await page.addInitScript(() => {
     class FakeWebSocket extends EventTarget {
@@ -760,7 +761,7 @@ test("saves selected model and sends it with a new turn", async ({ page }) => {
     .toBe("sol");
 });
 
-test("returns to running after an approval is approved", async ({ page }) => {
+test("Super-straight-through returns to running after an explicit approval", async ({ page }) => {
   const workspace = await mkdtemp(join(tmpdir(), "clw-ui-approval-"));
   const canonicalWorkspace = await realpath(workspace);
 
@@ -849,7 +850,7 @@ test("returns to running after an approval is approved", async ({ page }) => {
     Object.defineProperty(window, "WebSocket", { value: FakeWebSocket });
   });
 
-  await routeBootstrap(page);
+  await routeBootstrap(page, "super-straight-through");
   await routeWorkspace(page, canonicalWorkspace);
   await routeConversations(page);
   await routeModels(page, []);
@@ -861,12 +862,23 @@ test("returns to running after an approval is approved", async ({ page }) => {
   await page.getByRole("button", { name: "Send" }).click();
 
   await expect(page.locator(".turn-status-banner")).toContainText("Waiting for approval");
+  await expect(page.getByRole("article", { name: "Approval required" })).toBeFocused();
+  await expect(page.getByRole("button", { name: "Approve" })).toBeInViewport();
   await page.getByRole("button", { name: "Approve" }).click();
   await expect(page.locator(".turn-status-banner")).toContainText("Codex is working");
   await expect(page.locator(".status-row")).toContainText("running");
 });
 
-test("submits multiple-choice user input as one structured response", async ({ page }) => {
+for (const scenario of [
+  { name: "normal", height: 720, zoom: 1, standardScope: false, standardSecret: false },
+  { name: "short", height: 540, zoom: 1, standardScope: false, standardSecret: false },
+  { name: "enlarged", height: 600, zoom: 1.5, standardScope: false, standardSecret: false },
+  { name: "ignore unused custom text", height: 720, zoom: 1, standardScope: true, standardSecret: true },
+  { name: "standard scope with Other secret", height: 720, zoom: 1, standardScope: true, standardSecret: false },
+  { name: "Other scope with standard secret", height: 720, zoom: 1, standardScope: false, standardSecret: true }
+]) {
+test(`submits multiple-choice user input as one structured response (${scenario.name})`, async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: scenario.height });
   const workspace = await mkdtemp(join(tmpdir(), "clw-ui-user-input-"));
   const canonicalWorkspace = await realpath(workspace);
 
@@ -882,12 +894,17 @@ test("submits multiple-choice user input as one structured response", async ({ p
 
       constructor(_url: string) {
         super();
+        (window as unknown as { emitQuestionTest: (event: unknown) => void }).emitQuestionTest = (event) =>
+          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
         setTimeout(() => this.dispatchEvent(new Event("open")), 0);
       }
 
       send(data: string) {
         const command = JSON.parse(data) as { type?: string };
         if (command.type === "start_turn") {
+          for (let index = 0; index < 20; index++) this.dispatchEvent(new MessageEvent("message", {
+            data: JSON.stringify({ type: "activity", item: { id: `crowded-${index}`, kind: "command", title: `Inspect workspace file ${index}`, status: "completed", createdAt: Date.now() } })
+          }));
           setTimeout(() => {
             this.dispatchEvent(
               new MessageEvent("message", {
@@ -917,7 +934,7 @@ test("submits multiple-choice user input as one structured response", async ({ p
                         id: "scope",
                         header: "Scope",
                         question: "Which scope should be used?",
-                        isOther: false,
+                        isOther: true,
                         isSecret: false,
                         options: [
                           { label: "Focused", description: "Change only this feature." },
@@ -983,19 +1000,75 @@ test("submits multiple-choice user input as one structured response", async ({ p
   await routeModels(page, []);
 
   await page.goto("/");
+  await page.evaluate((zoom) => { document.documentElement.style.zoom = String(zoom); }, scenario.zoom);
   await page.getByLabel("Workspace path").fill(canonicalWorkspace);
   await page.getByRole("button", { name: "Use path" }).click();
+  await expect(page.getByRole("heading", { name: basename(canonicalWorkspace), exact: true })).toBeVisible();
   await page.getByPlaceholder("Send instructions to Codex").fill("Ask before changing anything");
   await page.getByRole("button", { name: "Send" }).click();
 
   await expect(page.locator(".turn-status-banner")).toContainText("Codex needs your input");
+  await expect(page.getByLabel("Collaboration mode")).toHaveCount(0);
+  const heading = page.getByRole("heading", { name: "Codex needs your input" });
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport();
+  await expect(page.getByPlaceholder("Send instructions to Codex")).toHaveCount(0);
+  await expect(page.getByPlaceholder("Steer active turn")).toHaveCount(0);
+  await expect(page.locator(".activity-drawer")).not.toHaveAttribute("open");
+  await page.getByRole("button", { name: "Stop", exact: true }).scrollIntoViewIfNeeded();
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeInViewport();
+  await page.locator(".activity-summary").click();
+  await expect(page.locator(".activity-drawer")).toHaveAttribute("open", "");
+  await expect.poll(() => page.locator(".answer-stage").evaluate((element) => element.clientHeight)).toBeGreaterThanOrEqual(180);
+  await page.locator(".activity-summary").click();
   await expect(page.getByText(/Suggested response window:/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Submit answers" })).toBeDisabled();
-  await page.getByRole("group", { name: "Which scope should be used?" }).getByLabel("Focused").check();
+  const focusedOption = page.getByRole("group", { name: "Which scope should be used?" }).getByLabel("Focused");
+  await focusedOption.focus();
+  await page.keyboard.press("Space");
+  await expect(focusedOption).toBeChecked();
+  const scopeGroup = page.getByRole("group", { name: "Which scope should be used?" });
+  await scopeGroup.getByLabel("Other").focus();
+  await page.keyboard.press("Space");
+  const scopeAnswer = page.getByLabel("Scope custom answer");
+  await expect(scopeAnswer).toBeFocused();
+  await expect(scopeAnswer).toBeInViewport();
+  await expect(scopeAnswer).toHaveJSProperty("tagName", "TEXTAREA");
+  await expect(scopeAnswer).toHaveAttribute("rows", "4");
+  await expect.poll(() => scopeAnswer.evaluate((element) => element.clientWidth / element.closest("fieldset")!.clientWidth)).toBeGreaterThan(0.9);
+  await scopeAnswer.fill("Only the question UI\nInclude keyboard accessibility");
+  await focusedOption.check();
+  await expect(scopeAnswer).toHaveCount(0);
+  await scopeGroup.getByLabel("Other").check();
+  await expect(scopeAnswer).toHaveValue("Only the question UI\nInclude keyboard accessibility");
+  await expect(scopeAnswer).toBeFocused();
+  await expect(page.getByRole("button", { name: "Submit answers" })).toBeDisabled();
   await page.getByRole("group", { name: "How should the credential be supplied?" }).getByLabel("Other").check();
   const customAnswer = page.getByLabel("Credential custom answer");
   await expect(customAnswer).toHaveAttribute("type", "password");
+  await expect(customAnswer).toBeFocused();
+  await expect(customAnswer).toBeInViewport();
   await customAnswer.fill("temporary-secret");
+  const credentialGroup = page.getByRole("group", { name: "How should the credential be supplied?" });
+  await credentialGroup.getByLabel("Keychain").check();
+  await expect(customAnswer).toHaveCount(0);
+  await credentialGroup.getByLabel("Other").check();
+  await expect(customAnswer).toHaveValue("temporary-secret");
+  await expect(page.getByRole("button", { name: "Submit answers" })).toBeEnabled();
+  await scopeAnswer.fill(" \n ");
+  await expect(page.getByRole("button", { name: "Submit answers" })).toBeDisabled();
+  await scopeAnswer.fill("Only the question UI\nInclude keyboard accessibility");
+  if (scenario.standardScope) {
+    await focusedOption.check();
+    await expect(scopeAnswer).toHaveCount(0);
+  }
+  if (scenario.standardSecret) {
+    await credentialGroup.getByLabel("Keychain").check();
+    await expect(customAnswer).toHaveCount(0);
+  }
+  await expect(page.getByRole("button", { name: "Submit answers" })).toBeEnabled();
+  await page.getByRole("button", { name: "Submit answers" }).scrollIntoViewIfNeeded();
+  await expect(page.getByRole("button", { name: "Submit answers" })).toBeInViewport();
   await page.getByRole("button", { name: "Submit answers" }).click();
 
   await expect
@@ -1008,13 +1081,28 @@ test("submits multiple-choice user input as one structured response", async ({ p
       type: "user_input_response",
       requestId: "request-input",
       answers: {
-        scope: { answers: ["Focused"] },
-        credential: { answers: ["temporary-secret"] }
+        scope: { answers: [scenario.standardScope ? "Focused" : "Only the question UI\nInclude keyboard accessibility"] },
+        credential: { answers: [scenario.standardSecret ? "Keychain" : "temporary-secret"] }
       }
     });
   await expect(page.locator(".turn-status-banner")).toContainText("Codex is working");
   await expect(page.getByText("temporary-secret")).toHaveCount(0);
+  await expect(page.getByPlaceholder("Send instructions to Codex")).toBeVisible();
+  await page.evaluate(() => {
+    const emit = (window as unknown as { emitQuestionTest: (event: unknown) => void }).emitQuestionTest;
+    emit({ type: "user_input_requested", request: {
+      id: "dismissed-request", protocolRequestId: 78, threadId: "thread-input", turnId: "turn-input", itemId: "second-question",
+      status: "pending", createdAt: Date.now(), questions: [{ id: "next", header: "Next", question: "Continue inspection?", isOther: false, isSecret: false,
+        options: [{ label: "Continue", description: "Read remaining files." }, { label: "Finish", description: "Summarize findings." }] }]
+    } });
+  });
+  await expect(page.getByRole("heading", { name: "Codex needs your input" })).toBeFocused();
+  await expect(page.locator(".activity-drawer")).not.toHaveAttribute("open");
+  await page.evaluate(() => (window as unknown as { emitQuestionTest: (event: unknown) => void }).emitQuestionTest({ type: "user_input_resolved", requestId: "dismissed-request", status: "dismissed" }));
+  await expect(page.getByRole("group", { name: "Continue inspection?" })).toHaveCount(0);
+  await expect(page.getByPlaceholder("Send instructions to Codex")).toBeVisible();
 });
+}
 
 test("adds a linked workspace to one conversation and sends every selected root", async ({ page }) => {
   const primary = await realpath(await mkdtemp(join(tmpdir(), "clw-ui-primary-")));
@@ -1113,6 +1201,64 @@ test("adds a linked workspace to one conversation and sends every selected root"
     .toContain(`"primaryWorkspacePath":"${primary}"`);
 });
 
+test("uses one implementation-capable workflow even for a previously saved Plan conversation", async ({ page }) => {
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "clw-mode-ui-")));
+  await routeBootstrap(page);
+  await routeWorkspace(page, workspace);
+  await routeModels(page, []);
+  await page.route("**/api/conversations?**", (route) => route.fulfill({ json: { conversations: [
+    { id: "saved-plan", title: "Saved planning conversation", workspacePath: workspace, preview: "", updatedAt: 1, archived: false }
+  ] } }));
+  await page.addInitScript(() => {
+    class FakeWebSocket extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = 1;
+      constructor(_url: string) {
+        super();
+        (window as unknown as { emitModeTest: (event: unknown) => void }).emitModeTest = (event) =>
+          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+        setTimeout(() => this.dispatchEvent(new Event("open")), 0);
+      }
+      send(raw: string) {
+        const command = JSON.parse(raw);
+        (window as unknown as { modeCommand: unknown }).modeCommand = command;
+        if (command.type === "read_thread") setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({
+          type: "history_loaded", requestId: command.requestId,
+          history: { threadId: command.threadId, turnStatus: "completed", collaborationMode: "plan", messages: [], activities: [] }
+        }) })), 0);
+      }
+      close() {}
+    }
+    Object.defineProperty(window, "WebSocket", { value: FakeWebSocket });
+  });
+  await page.goto("/");
+  await page.getByLabel("Workspace path").fill(workspace);
+  await page.getByRole("button", { name: "Use path" }).click();
+  const selector = page.getByLabel("Collaboration mode");
+  await expect(selector).toHaveCount(0);
+  await page.getByText("Saved planning conversation", { exact: true }).click();
+  await expect(page.getByText("Loading Saved planning conversation…")).toHaveCount(0);
+  await page.getByPlaceholder("Send instructions to Codex").fill("Implement the plan");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { modeCommand: unknown }).modeCommand)).toMatchObject({ type: "start_turn", collaborationMode: "default", threadId: "saved-plan" });
+  await expect(selector).toHaveCount(0);
+  await page.evaluate(() => (window as unknown as { emitModeTest: (event: unknown) => void }).emitModeTest({ type: "turn_state", threadId: "saved-plan", turnId: "test-turn", status: "completed" }));
+  await expect(selector).toHaveCount(0);
+});
+
+test("shows a clear error when the interactive workflow is unavailable", async ({ page }) => {
+  await routeBootstrap(page);
+  await routeModels(page, []);
+  await page.route("**/api/collaboration-modes", (route) => route.fulfill({ json: { modes: [] } }));
+  await page.goto("/");
+  await expect(page.getByLabel("Collaboration mode")).toHaveCount(0);
+  await expect(page.getByText("Interactive implementation is unavailable.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
+});
+
 async function routeBootstrap(
   page: Page,
   runMode: "approval-driven" | "straight-through" | "super-straight-through" | null = "approval-driven",
@@ -1166,6 +1312,9 @@ async function routeConversations(page: Page) {
 }
 
 async function routeModels(page: Page, models: unknown[]) {
+  await page.route("**/api/collaboration-modes", async (route) => {
+    await route.fulfill({ json: { modes: ["default", "plan"] } });
+  });
   await page.route("**/api/models", async (route) => {
     await route.fulfill({
       contentType: "application/json",

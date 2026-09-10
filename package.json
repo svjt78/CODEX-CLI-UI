@@ -9,7 +9,7 @@
     "packages/*"
   ],
   "scripts": {
-    "generate:protocol": "codex app-server generate-ts --out packages/protocol-generated/src && codex app-server generate-json-schema --out packages/protocol-generated/schema",
+    "generate:protocol": "codex app-server generate-ts --experimental --out packages/protocol-generated/src && codex app-server generate-json-schema --experimental --out packages/protocol-generated/schema",
     "build:packages": "tsc -b packages/protocol-generated packages/shared packages/protocol-adapter packages/ui",
     "build": "npm run build:packages && npm run build -w apps/web && npm run build -w apps/controller",
     "dev": "npm run build:packages && npm run build -w apps/web && npm run dev -w apps/controller",
@@ -56,4 +56,3 @@
     "zod": "^3.25.76"
   }
 }
-

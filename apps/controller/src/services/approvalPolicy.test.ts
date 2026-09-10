@@ -10,6 +10,11 @@ import {
 } from "./approvalPolicy.js";
 
 describe("straight-through approval policy", () => {
+  it("requires a decision for malformed file targets or grant roots", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "clw-approval-malformed-"));
+    await expect(classifyStraightThroughApproval("item/fileChange/requestApproval", {}, workspace, "workspace-write", [""])).resolves.toMatchObject({ action: "require-user" });
+    await expect(classifyStraightThroughApproval("item/fileChange/requestApproval", { grantRoot: 42 }, workspace, "workspace-write", [join(workspace, "new.txt")])).resolves.toMatchObject({ action: "require-user" });
+  });
   it("keeps Codex approval routing under controller and user control", () => {
     expect(approvalProtocolSettings("straight-through")).toEqual({
       approvalPolicy: "on-request",
@@ -34,7 +39,7 @@ describe("straight-through approval policy", () => {
     expect(effectivePermissionMode("approval-driven", "workspace-write")).toBe("workspace-write");
   });
 
-  it("identifies only local execution approval methods for fail-closed suppression", () => {
+  it("identifies local execution approval methods separately from connector requests", () => {
     expect(isLocalExecutionApprovalMethod("item/commandExecution/requestApproval")).toBe(true);
     expect(isLocalExecutionApprovalMethod("item/fileChange/requestApproval")).toBe(true);
     expect(isLocalExecutionApprovalMethod("item/permissions/requestApproval")).toBe(true);

@@ -474,9 +474,21 @@ button.danger {
 
 .conversation-layout {
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto auto;
+  grid-template-rows: minmax(180px, 1fr) auto auto;
   min-height: 0;
   flex: 1;
+  overflow: auto;
+}
+
+.has-pending-questions .composer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.has-pending-questions .activity-drawer[open] {
+  max-height: min(25vh, 180px);
 }
 
 .answer-stage,
@@ -907,10 +919,31 @@ button.danger {
 
 .user-input-custom {
   background: var(--panel);
+  width: 100%;
+}
+
+.custom-answer-field {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  min-width: 0;
+}
+
+.custom-answer-field label {
+  font-weight: 700;
+}
+
+textarea.user-input-custom {
+  resize: vertical;
+  max-height: 240px;
+  overflow: auto;
 }
 
 .user-input-actions {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
   justify-content: flex-end;
 }
 
